@@ -15,9 +15,9 @@
 - **JSON-RPC 2.0 IPC** — Unix socket / TCP для внешних приложений
 - **MCP-совместимая схема** — эндпоинт `schema` для AI-агентов
 - **Мониторинг** — `health`, `stats`, `errors`
-- **Свой протокол** — собственная реализация MAX WebSocket клиента
-- **Устойчивое соединение** — keepalive, автоматический reconnect и аккуратный shutdown без шумных background exception
-- **Безопасность** — SO_PEERCRED, rate limiting, idle timeout, symlink-защита
+- **Свой протокол** — нативный MAX WebSocket клиент на бинарном `proto=10` (MsgPack + LZ4, `wss://api.oneme.ru/websocket`)
+- **Устойчивое соединение** — keepalive + ACK серверных ping, автоматический reconnect без утечек сокетов и аккуратный shutdown без шумных background exception
+- **Безопасность** — SO_PEERCRED, rate limiting, idle timeout, symlink-защита, SSRF-валидация и потоковый лимит загрузок медиа, редактирование секретов в логах и статистике
 
 ## Структура проекта
 
@@ -26,17 +26,19 @@ maxBridge/
 └── cli/                           ← Основное приложение
     ├── src/maxbridge/
     │   ├── protocol/              ← Нативный MAX WebSocket клиент
-    │   │   ├── max_client.py      ← Подключение, авторизация, RPC
+    │   │   ├── framing.py         ← Бинарный фрейминг proto=10 (MsgPack + LZ4)
+    │   │   ├── max_client.py      ← Подключение, авторизация, RPC, heartbeat
     │   │   └── errors.py          ← Типизированные ошибки
     │   ├── auth/                  ← Авторизация
-    │   │   ├── qr_auth.py         ← QR-код авторизация
+    │   │   ├── identity.py        ← Каноническая проверка MAX contact ID
+    │   │   ├── qr_auth.py         ← QR-код авторизация и 2FA пароль (opcode 115)
     │   │   ├── sms_auth.py        ← SMS авторизация (fallback)
     │   │   ├── session.py         ← Зашифрованное хранение сессий
     │   │   ├── encryption.py      ← Fernet шифрование
     │   │   └── token_auth.py      ← Авторизация по токену
     │   ├── client/                ← Управление аккаунтами
     │   │   ├── account.py         ← Один MAX аккаунт
-    │   │   ├── account_manager.py ← Реестр мульти-аккаунтов
+    │   │   ├── account_manager.py ← Реестр мульти-аккаунтов и арбитраж producer
     │   │   ├── connection.py      ← WebSocket + reconnect
     │   │   └── event_router.py    ← Роутинг по опкодам
     │   ├── bridge/                ← Мост сообщений
@@ -45,11 +47,13 @@ maxBridge/
     │   ├── telegram/              ← Telegram оповещения
     │   │   ├── forwarder.py       ← Пересылка сообщений MAX → Telegram
     │   │   ├── control_bot.py     ← Telegram бот управления и QR flow
+    │   │   ├── polling_lease.py   ← Локальная аренда long polling (abstract AF_UNIX)
     │   │   └── config.py          ← Конфиг telegram.json
     │   ├── cache/                 ← LRU-кеш
     │   │   └── entity_cache.py    ← Кеш имён пользователей и чатов
     │   ├── handlers/              ← Обработчики
-    │   │   └── message.py         ← Входящие сообщения
+    │   │   ├── message.py         ← Входящие сообщения (opcode 128)
+    │   │   └── attachment.py      ← Отложенная дозагрузка вложений (opcode 136)
     │   ├── ipc/                   ← IPC сервер
     │   │   ├── server.py          ← Unix socket / TCP
     │   │   ├── methods.py         ← RPC методы
@@ -226,9 +230,15 @@ runtime-конфигурацию. Telegram control bot читает этот ж�
 
 ## Надежность
 
-- WebSocket клиент поддерживает keepalive и автоматически инициирует reconnect при таймаутах и закрытии соединения
-- Reconnect выполняется отдельной задачей с ограниченным числом попыток и повторной token auth
-- При disconnect/reconnect корректно очищаются pending RPC futures и фоновые задачи, чтобы не оставлять `Task/Future exception was never retrieved`
+- WebSocket клиент работает по актуальному бинарному протоколу MAX `proto=10` (`wss://api.oneme.ru/websocket`, MsgPack + LZ4), поддерживает keepalive, ACK серверных heartbeat-пакетов и автоматически инициирует reconnect при таймаутах, закрытии или сбоях сокета
+- Reconnect выполняется отдельной задачей с ограниченным числом попыток, закрывает неудачные соединения без утечек и не стирает сохранённую сессию на сетевых/TLS/WebSocket-сбоях
+- Повторная авторизация через Telegram `/auth` проходит через канонический арбитраж `AccountManager` и сразу включает приём сообщений; изменения `telegram.json` подхватываются live-reload и для форвардера, и для бота управления
+- Telegram форвардер использует актуальный `link_preview_options`, HTML-безопасную обрезку длинных сообщений/подписей, потоковый лимит и SSRF-проверку при скачивании медиа и повтор при `HTTP 429` (`retry_after`)
+- При disconnect/reconnect корректно очищаются pending RPC futures, attachment waiters и фоновые задачи, чтобы не оставлять `Task/Future exception was never retrieved`
+
+### Обновление до `0.2.0`
+
+Если у вас уже есть существующий `cli/config/local.yaml` от версии `0.1.x` со старой секцией `max_client` (`wss://ws-api.oneme.ru/websocket`, `rpc_version: 11`, `app_version: "26.2.2"`), удалите секцию `max_client` из `config/local.yaml` или обновите её по образцу `cli/src/maxbridge/data/default.yaml` (`wss://api.oneme.ru/websocket`, `rpc_version: 10`, `app_version: "26.11.9"`). Также обновите окружение локальной установкой (`./cli/deploy/install.sh` или `.venv/bin/python -m pip install .`), чтобы установились зависимости `msgpack` и `lz4`.
 
 ## Конфигурация
 
@@ -545,8 +555,9 @@ operator-triggered restart выбранного единственного super
 ## Тестирование
 
 ```bash
-cd maxBridge/cli && source .venv/bin/activate
-python -m pytest tests/ -v
+cd maxBridge/cli
+.venv/bin/pytest -q -W default
+.venv/bin/ruff check src tests
 ```
 
 ## Лицензия

@@ -19,7 +19,7 @@ class TestSession:
         assert s.token == "tok456"
 
         # Verify encrypted on disk
-        raw = open(path).read()
+        raw = Path(path).read_text(encoding="utf-8")
         assert "dev123" not in raw
         assert "tok456" not in raw
 

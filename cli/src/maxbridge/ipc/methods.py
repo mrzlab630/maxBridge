@@ -9,11 +9,16 @@ from maxbridge.client.account_manager import AccountManager
 from maxbridge.ipc.schema import get_mcp_schema
 from maxbridge.ipc.stats import StatsCollector
 from maxbridge.media.uploader import get_download_url, upload_and_send_file, upload_and_send_photo
+from maxbridge.protocol.errors import raise_for_payload
 from maxbridge.utils.constants import MAX_HISTORY_COUNT, MAX_MESSAGE_LENGTH, MAX_USER_IDS
 
 logger = logging.getLogger("maxbridge.ipc.methods")
 
 RpcHandler = Callable[..., Coroutine[Any, Any, dict[str, Any]]]
+
+
+def _is_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
 
 
 class RpcMethods:
@@ -80,7 +85,9 @@ class RpcMethods:
         return self._stats.get_stats()
 
     async def errors(self, limit: Any = 50, **_kw) -> dict[str, Any]:
-        if not isinstance(limit, int):
+        if not _is_int(limit):
+            if isinstance(limit, bool):
+                raise TypeError("limit must be an integer")
             limit = 50
         limit = min(max(1, limit), 100)
         return {"errors": self._stats.get_errors(limit)}
@@ -93,7 +100,7 @@ class RpcMethods:
     async def send_message(self, account_id: Any = "", chat_id: Any = 0,
                            text: Any = "", **_kw) -> dict[str, Any]:
         account_id = self._resolve_account_id(account_id)
-        if not isinstance(chat_id, int):
+        if not _is_int(chat_id):
             raise TypeError("chat_id must be an integer")
         if not isinstance(text, str):
             raise TypeError("text must be a string")
@@ -103,12 +110,23 @@ class RpcMethods:
             raise ValueError(f"text too long (max {MAX_MESSAGE_LENGTH} chars)")
         account = self._manager.require(account_id)
         result = await account.connection.send_message(chat_id, text)
-        return {"sent": True, "account_id": account_id, "result": str(result)}
+        payload = {}
+        if isinstance(result, dict):
+            envelope_payload = result.get("payload", {})
+            if isinstance(envelope_payload, dict):
+                raise_for_payload(envelope_payload, context="send_message")
+                payload = envelope_payload
+        return {
+            "sent": True,
+            "account_id": account_id,
+            "result": str(result),
+            "payload": payload,
+        }
 
     async def send_photo(self, account_id: Any = "", chat_id: Any = 0,
                          file_path: Any = "", caption: Any = "", **_kw) -> dict[str, Any]:
         account_id = self._resolve_account_id(account_id)
-        if not isinstance(chat_id, int) or not chat_id:
+        if not _is_int(chat_id) or not chat_id:
             raise ValueError("chat_id is required (integer)")
         if not isinstance(file_path, str) or not file_path:
             raise ValueError("file_path is required")
@@ -119,7 +137,7 @@ class RpcMethods:
     async def send_file(self, account_id: Any = "", chat_id: Any = 0,
                         file_path: Any = "", caption: Any = "", **_kw) -> dict[str, Any]:
         account_id = self._resolve_account_id(account_id)
-        if not isinstance(chat_id, int) or not chat_id:
+        if not _is_int(chat_id) or not chat_id:
             raise ValueError("chat_id is required (integer)")
         if not isinstance(file_path, str) or not file_path:
             raise ValueError("file_path is required")
@@ -130,9 +148,11 @@ class RpcMethods:
     async def get_history(self, account_id: Any = "", chat_id: Any = 0,
                           count: Any = 30, **_kw) -> dict[str, Any]:
         account_id = self._resolve_account_id(account_id)
-        if not isinstance(chat_id, int) or not chat_id:
+        if not _is_int(chat_id) or not chat_id:
             raise ValueError("chat_id is required (integer)")
-        if not isinstance(count, int):
+        if not _is_int(count):
+            if isinstance(count, bool):
+                raise TypeError("count must be an integer")
             count = 30
         count = min(max(1, count), MAX_HISTORY_COUNT)
         account = self._manager.require(account_id)
@@ -142,7 +162,7 @@ class RpcMethods:
     async def get_chat_info(self, account_id: Any = "",
                             chat_id: Any = 0, **_kw) -> dict[str, Any]:
         account_id = self._resolve_account_id(account_id)
-        if not isinstance(chat_id, int) or not chat_id:
+        if not _is_int(chat_id) or not chat_id:
             raise ValueError("chat_id is required (integer)")
         account = self._manager.require(account_id)
         result = await account.connection.resolve_chat(chat_id)
@@ -153,7 +173,7 @@ class RpcMethods:
         account_id = self._resolve_account_id(account_id)
         if not user_ids:
             raise ValueError("user_ids is required")
-        if not isinstance(user_ids, list) or not all(isinstance(x, int) for x in user_ids):
+        if not isinstance(user_ids, list) or not all(_is_int(x) for x in user_ids):
             raise TypeError("user_ids must be a list of integers")
         if len(user_ids) > MAX_USER_IDS:
             raise ValueError(f"Too many user_ids (max {MAX_USER_IDS})")
@@ -165,11 +185,11 @@ class RpcMethods:
                                message_id: Any = "", file_id: Any = 0,
                                media_type: Any = "file", **_kw) -> dict[str, Any]:
         account_id = self._resolve_account_id(account_id)
-        if not isinstance(chat_id, int) or not chat_id:
+        if not _is_int(chat_id) or not chat_id:
             raise ValueError("chat_id is required")
         if not message_id:
             raise ValueError("message_id is required")
-        if not isinstance(file_id, int) or not file_id:
+        if not _is_int(file_id) or not file_id:
             raise ValueError("file_id is required")
         account = self._manager.require(account_id)
         url = await get_download_url(
@@ -180,6 +200,14 @@ class RpcMethods:
 
     async def subscribe(self, account_ids: Any = None,
                         chat_ids: Any = None, **_kw) -> dict[str, Any]:
+        if account_ids is not None and (
+            not isinstance(account_ids, list) or not all(isinstance(x, str) for x in account_ids)
+        ):
+            raise TypeError("account_ids must be a list of strings")
+        if chat_ids is not None and (
+            not isinstance(chat_ids, list) or not all(_is_int(x) for x in chat_ids)
+        ):
+            raise TypeError("chat_ids must be a list of integers")
         filt = self._bus.make_filter(account_ids, chat_ids)
         return {"subscribed": True, "filter": filt.to_dict()}
 
@@ -187,7 +215,7 @@ class RpcMethods:
         return {"unsubscribed": True}
 
     async def list_methods(self, **_kw) -> dict[str, Any]:
-        return {"methods": list(self._methods.keys())}
+        return {"methods": list(self._methods)}
 
     # ── Internal ────────────────────────────────────────────
 

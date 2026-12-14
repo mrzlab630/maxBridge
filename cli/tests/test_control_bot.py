@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import aiohttp
@@ -9,9 +10,10 @@ import pytest
 
 import maxbridge.telegram.control_bot as control_bot_module
 from maxbridge.ipc.stats import StatsCollector
-from maxbridge.telegram.config import TelegramConfig
+from maxbridge.telegram.config import TelegramConfig, save_telegram_config
 from maxbridge.telegram.control_bot import (
     TelegramControlBot,
+    TelegramPollingExternalConflict,
     _normalize_secret_text,
     _NormalizedSecret,
     _PendingSecretPrompt,
@@ -230,6 +232,50 @@ class TestTelegramControlBot:
         bot._send_photo.assert_awaited_once()
         bot._send_message.assert_awaited_once()
 
+    async def test_qr_flow_releases_raw_client_and_activates_manager_producer(self, monkeypatch):
+        bot, manager = self._make_bot()
+        account = manager.require.return_value
+        account.is_connected = False
+        account.connect = AsyncMock()
+        account.connection.create_raw_client = AsyncMock()
+        account.connection.release_raw_client = AsyncMock()
+
+        async def activate(account_id):
+            assert account_id == "default"
+            account.connection.release_raw_client.assert_awaited_once_with()
+
+        manager.activate_reauthenticated_account = AsyncMock(side_effect=activate)
+        bot._send_qr_message = AsyncMock(return_value={"result": {"message_id": 5}})
+        bot._delete_message = AsyncMock()
+        bot._send_message = AsyncMock()
+        monkeypatch.setattr(control_bot_module, "request_qr_session", AsyncMock(
+            return_value=SimpleNamespace(qr_link="https://example.test/qr"),
+        ))
+        monkeypatch.setattr(control_bot_module, "poll_qr_until_scanned", AsyncMock(
+            return_value=True,
+        ))
+        monkeypatch.setattr(control_bot_module, "complete_qr_auth", AsyncMock())
+
+        await bot._run_auth_flow("default", "manual", "manual", "1000000001")
+
+        manager.activate_reauthenticated_account.assert_awaited_once_with("default")
+        account.connect.assert_not_awaited()
+        bot._delete_message.assert_awaited_once_with(5, chat_id="1000000001")
+        assert "Авторизация восстановлена" in bot._send_message.await_args.args[0]
+
+    async def test_send_message_uses_balanced_html_and_modern_preview_options(self):
+        bot, _manager = self._make_bot()
+        bot._call = AsyncMock()
+        text = "<b>" + ("x" * 4087) + "&amp;tail</b>"
+
+        await bot._send_message(text)
+
+        method, payload = bot._call.await_args.args
+        assert method == "sendMessage"
+        assert payload["text"] == "<b>" + ("x" * 4087) + "</b>"
+        assert payload["link_preview_options"] == {"is_disabled": True}
+        assert "disable_web_page_preview" not in payload
+
     @pytest.mark.asyncio
     async def test_call_logs_transient_disconnect_as_warning(self, caplog):
         bot, _manager = self._make_bot()
@@ -244,6 +290,97 @@ class TestTelegramControlBot:
         assert "transient request error" in caplog.text
         assert "ServerDisconnectedError" in caplog.text
         assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+@pytest.fixture
+def reloadable_bot(tmp_path, monkeypatch):
+    path = tmp_path / "custom-telegram.json"
+    bot = TelegramControlBot(MagicMock(), StatsCollector(), bot_username="Fallback_bot",
+                             config_path=path)
+    lease_factory = MagicMock()
+    session_factory = MagicMock(side_effect=lambda **_: MagicMock(
+        closed=False, close=AsyncMock(),
+    ))
+    monkeypatch.setattr(control_bot_module, "TelegramPollingLease", lease_factory)
+    monkeypatch.setattr(control_bot_module.aiohttp, "ClientSession", session_factory)
+    bot._bootstrap_offset = AsyncMock(return_value=123)
+    bot._poll_loop = AsyncMock(side_effect=asyncio.Event().wait)
+    return bot, path, lease_factory, session_factory
+
+
+async def test_custom_path_reload_restarts_polling_and_discovers_bot_username(reloadable_bot):
+    bot, path, lease_factory, session_factory = reloadable_bot
+    config = TelegramConfig(enabled=True, bot_token="old", chat_id="1")
+    save_telegram_config(config, path)
+    bot._call = AsyncMock(side_effect=[{"result": {"username": "ActualBot"}}, None, None])
+
+    try:
+        await bot.start()
+        initial_poll = bot._poll_task
+        initial_http = bot._http
+        assert bot.is_ready
+        assert bot._parse_command("/status@ActualBot") == ("status", "")
+        assert bot._parse_command("/status@Fallback_bot") == ("", "")
+        bot._call.assert_awaited_once_with("getMe", {})
+
+        path.write_text("{", encoding="utf-8")
+        assert not await bot.reload()
+        assert bot._poll_task is initial_poll
+
+        save_telegram_config(TelegramConfig(True, "old", "1", ["3"]), path)
+        assert await bot.reload()
+        assert initial_poll.cancelled()
+        initial_http.close.assert_awaited_once_with()
+        assert bot._allowed_chat_ids == {"3"}
+        assert bot._parse_command("/status@Fallback_bot") == ("status", "")
+
+        save_telegram_config(TelegramConfig(True, "new", "2", ["2"]), path)
+        assert await bot.reload()
+        assert bot._default_chat_id == "2"
+        assert bot.is_ready
+        assert not await bot.reload()
+        lease_factory.assert_called_with("new")
+        assert session_factory.call_count == 3
+
+        save_telegram_config(TelegramConfig(), path)
+        assert await bot.reload()
+        assert not bot.is_ready
+        assert bot.polling_health["conflict_state"] == "disabled"
+    finally:
+        await bot.stop()
+
+
+@pytest.mark.parametrize("at_startup", [True, False])
+async def test_reload_never_reopens_latched_external_conflict(reloadable_bot, at_startup):
+    bot, path, lease_factory, session_factory = reloadable_bot
+    save_telegram_config(TelegramConfig(True, "original", "1"), path)
+    conflict = TelegramPollingExternalConflict()
+    bot._call = AsyncMock(return_value=None)
+    if at_startup:
+        bot._bootstrap_offset.side_effect = conflict
+    else:
+        del bot._poll_loop
+        bot._get_updates = AsyncMock(side_effect=conflict)
+
+    await bot.start()
+    if not at_startup:
+        await asyncio.wait_for(bot._poll_task, timeout=1)
+    for config in [TelegramConfig(), TelegramConfig(True, "replacement", "2", ["2"])]:
+        save_telegram_config(config, path)
+        assert not await bot.reload()
+        await bot.start()
+        await bot.stop()
+
+    assert bot.polling_health == {
+        "polling_enabled": False,
+        "lease_held": False,
+        "conflict_state": "external_conflict",
+        "consecutive_conflicts": 1,
+    }
+    lease_factory.assert_called_once_with("original")
+    lease_factory.return_value.release.assert_called_once_with()
+    session_factory.assert_called_once()
+    assert bot._call.await_count == (0 if at_startup else 1)
 
 
 class _FailingHttp:

@@ -4,6 +4,8 @@ import asyncio
 import logging
 import time as _time
 
+from rich.markup import escape
+from rich.text import Text
 from textual import on, work
 from textual.app import ComposeResult
 from textual.binding import Binding
@@ -17,11 +19,59 @@ from maxbridge.cache.entity_cache import _extract_user_name
 from maxbridge.protocol.max_client import MaxClient
 from maxbridge.tui.helpers import connect_and_login
 from maxbridge.tui.styles import CYBERPUNK_CSS
-from maxbridge.utils.constants import Opcode
+from maxbridge.utils.constants import MAX_USER_IDS, Opcode
 from maxbridge.utils.logger import redact_secrets
 
 HISTORY_COUNT = 30
 logger = logging.getLogger("maxbridge.tui.chat_view")
+
+
+def _parse_user_id(value: object) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value or None
+    if isinstance(value, str) and value.lstrip("+-").isdecimal():
+        try:
+            return int(value) or None
+        except ValueError:
+            pass
+    return None
+
+
+def _contact_names(contacts: list[dict]) -> dict[int, str]:
+    names: dict[int, str] = {}
+    for contact in contacts:
+        user_id = _parse_user_id(contact.get("id")) or _parse_user_id(contact.get("userId"))
+        name = _extract_user_name(contact) or contact.get("nick") or contact.get("username")
+        if user_id is not None and isinstance(name, str) and name:
+            names[user_id] = name
+    return names
+
+
+def _dialog_participant_ids(chat: dict) -> list[int]:
+    return [
+        user_id for participant in chat.get("participants") or {}
+        if (user_id := _parse_user_id(participant)) is not None
+    ]
+
+
+async def _resolve_user_names(
+    client: MaxClient, user_ids: set[int], names: dict[int, str],
+) -> None:
+    """Fill missing display names without failing the caller on an RPC error."""
+    missing_ids = sorted(user_ids - names.keys())
+    for start in range(0, len(missing_ids), MAX_USER_IDS):
+        chunk = missing_ids[start:start + MAX_USER_IDS]
+        try:
+            response = await client.invoke_method(
+                opcode=Opcode.RESOLVE_USERS, payload={"contactIds": chunk},
+            )
+        except Exception as exc:
+            logger.debug("Failed to resolve MAX user names: %s", redact_secrets(exc))
+            continue
+        payload = response.get("payload") or {}
+        names.update(_contact_names(payload.get("contacts") or payload.get("users") or []))
 
 
 class ConfirmLeaveScreen(ModalScreen[bool]):
@@ -41,9 +91,9 @@ class ConfirmLeaveScreen(ModalScreen[bool]):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="leave-box"):
-            yield Label(
-                f"[bold red]⚠️ Отписаться от '{self._chat_name}'?[/bold red]\n\n"
-                f"  [dim]Вы перестанете получать сообщения.[/dim]")
+            yield Label(Text.from_markup(
+                f"[bold red]⚠️ Отписаться от '{escape(self._chat_name)}'?[/bold red]\n\n"
+                "  [dim]Вы перестанете получать сообщения.[/dim]"))
             yield OptionList(
                 Option("[red]🚪 Да, отписаться[/red]", id="yes"),
                 Option("[green]✋ Нет, остаться[/green]", id="no"),
@@ -77,6 +127,7 @@ class ChatViewScreen(Screen):
         self._my_id: int = 0
         self._chat_name: str = ""
         self._can_write: bool = False
+        self._send_tasks: set[asyncio.Task[None]] = set()
 
     def compose(self) -> ComposeResult:
         yield Label(f"  💬 ЧАТ {self._chat_id}", id="chat-header-label")
@@ -95,7 +146,6 @@ class ChatViewScreen(Screen):
         self._load()
 
     def action_go_back(self) -> None:
-        self._cleanup()
         self.app.pop_screen()
 
     @on(OptionList.OptionSelected, "#chat-actions")
@@ -163,13 +213,12 @@ class ChatViewScreen(Screen):
         ol.add_option(Option(
             "[red]🚪 Отписаться от канала[/red]", id="leave"))
 
-
     async def on_unmount(self) -> None:
-        self._cleanup()
-
-    def _cleanup(self) -> None:
-        if self._client:
-            asyncio.ensure_future(self._safe_disconnect())
+        if self._send_tasks:
+            for task in self._send_tasks:
+                task.cancel()
+            await asyncio.gather(*self._send_tasks, return_exceptions=True)
+        await self._safe_disconnect()
 
     async def _safe_disconnect(self) -> None:
         client = self._client
@@ -192,7 +241,9 @@ class ChatViewScreen(Screen):
             self._write_error("⏳ Подключение, подождите...")
             return
         # Запускаем в том же asyncio loop где живёт WebSocket
-        asyncio.ensure_future(self._do_send_async(text))
+        task = asyncio.create_task(self._do_send_async(text))
+        self._send_tasks.add(task)
+        task.add_done_callback(self._send_tasks.discard)
 
     async def _do_send_async(self, text: str) -> None:
         payload = {"chatId": self._chat_id, "message": {"text": text}}
@@ -223,7 +274,9 @@ class ChatViewScreen(Screen):
 
     async def _reconnect(self) -> None:
         await self._safe_disconnect()
-        self._client, _ = await connect_and_login(self._session)
+        self._client, _ = await connect_and_login(
+            self._session, config=getattr(self.app, "_config", None),
+        )
         self._attach_live_listener()
 
     def _attach_live_listener(self) -> None:
@@ -255,8 +308,8 @@ class ChatViewScreen(Screen):
         try:
             log = self.query_one("#chat-log", RichLog)
             sid = msg.get("sender")
-            name = self._names.get(sid, str(sid))
-            text = msg.get("text", "")
+            name = escape(self._names.get(sid, str(sid)))
+            text = escape(str(msg.get("text") or ""))
             att = msg.get("attaches", [])
             att_s = f" [dim]📎({len(att)})[/dim]" if att else ""
             is_me = sid == self._my_id
@@ -270,7 +323,7 @@ class ChatViewScreen(Screen):
     def _write_error(self, text: str) -> None:
         try:
             log = self.query_one("#chat-log", RichLog)
-            log.write(f"[bold red]  ✖ {redact_secrets(text)}[/bold red]")
+            log.write(f"[bold red]  ✖ {escape(redact_secrets(text))}[/bold red]")
             log.scroll_end(animate=False)
         except Exception:
             pass
@@ -278,7 +331,7 @@ class ChatViewScreen(Screen):
     def _write_msg_system(self, text: str) -> None:
         try:
             log = self.query_one("#chat-log", RichLog)
-            log.write(f"[bold yellow]  ℹ️ {text}[/bold yellow]")
+            log.write(f"[bold yellow]  ℹ️ {escape(text)}[/bold yellow]")
             log.scroll_end(animate=False)
         except Exception:
             pass
@@ -288,19 +341,34 @@ class ChatViewScreen(Screen):
         log = self.query_one("#chat-log", RichLog)
         header = self.query_one("#chat-header-label", Label)
         try:
-            self._client, login_resp = await connect_and_login(self._session)
-            self._my_id = ((login_resp.get("payload") or {})
-                           .get("profile", {}).get("contact", {}).get("id", 0))
+            self._client, login_resp = await connect_and_login(
+                self._session, config=getattr(self.app, "_config", None),
+            )
+            lp = login_resp.get("payload") or {}
+            profile_contact = (lp.get("profile") or {}).get("contact") or {}
+            self._my_id = _parse_user_id(profile_contact.get("id")) or 0
+            self._names.update(_contact_names(lp.get("contacts") or []))
 
             # Инфо о чате
             cr = await self._client.invoke_method(
                 opcode=Opcode.RESOLVE_CHAT,
                 payload={"chatIds": [self._chat_id]})
             chats = (cr.get("payload") or {}).get("chats", [])
-            name, ctype = "DM", ""
+            name, ctype = "", ""
+            peer_id = None
             if chats:
-                name = chats[0].get("title") or chats[0].get("name") or "DM"
-                ctype = chats[0].get("type", "")
+                chat = chats[0]
+                name = chat.get("title") or chat.get("name")
+                ctype = chat.get("type", "")
+                if not name and ctype == "DIALOG":
+                    participants = _dialog_participant_ids(chat)
+                    peer_id = next((pid for pid in participants if pid != self._my_id), None)
+                    if peer_id is not None:
+                        await _resolve_user_names(self._client, {peer_id}, self._names)
+                        name = self._names.get(peer_id)
+                    elif participants:
+                        name = "Избранное"
+            name = name or "DM"
             self._chat_name = name
             is_channel = ctype == "CHANNEL"
             self._can_write = not is_channel
@@ -312,8 +380,8 @@ class ChatViewScreen(Screen):
             if is_channel:
                 ol = self.query_one("#chat-actions", OptionList)
                 ol.clear_options()
-            header.update(
-                f"  💬 {name} ({ctype}) [id:{self._chat_id}]  │  ESC=назад")
+            header.update(Text(
+                f"  💬 {name} ({ctype}) [id:{self._chat_id}]  │  ESC=назад"))
 
             # История
             now_ms = int(_time.time() * 1000)
@@ -325,15 +393,11 @@ class ChatViewScreen(Screen):
             messages = (hr.get("payload") or {}).get("messages", [])
 
             # Резолв отправителей
-            sids = {m.get("sender") for m in messages
-                    if isinstance(m.get("sender"), int)}
-            if sids:
-                ur = await self._client.invoke_method(
-                    opcode=Opcode.RESOLVE_USERS,
-                    payload={"contactIds": list(sids)})
-                for c in (ur.get("payload") or {}).get("contacts", []):
-                    uid = c.get("id") or c.get("userId")
-                    self._names[uid] = _extract_user_name(c) or str(uid)
+            sender_ids = {
+                message["sender"] for message in messages
+                if type(message.get("sender")) is int and message["sender"] != peer_id
+            }
+            await _resolve_user_names(self._client, sender_ids, self._names)
 
             for msg in messages:
                 self._write_msg(msg)
@@ -345,6 +409,6 @@ class ChatViewScreen(Screen):
             )
             log.write(
                 "[bold red]  ❌ Ошибка подключения: "
-                f"{redact_secrets(e)}[/bold red]"
+                f"{escape(redact_secrets(e))}[/bold red]"
             )
             log.write("[dim]  Нажмите ESC и откройте чат заново[/dim]")

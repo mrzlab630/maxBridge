@@ -4,15 +4,17 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "maxbridge"
-version = "0.1.13"
+version = "0.2.0"
 description = "MAX Messenger bridge daemon — receive and forward messages via JSON-RPC IPC"
 requires-python = ">=3.10"
 license = {text = "MIT"}
 dependencies = [
-    "websockets>=12.0",
-    "pyyaml>=6.0",
-    "aiohttp>=3.9.0",
-    "cryptography>=41.0",
+    "websockets>=14.0",
+    "pyyaml>=6.0.4",
+    "aiohttp>=3.14.5",
+    "cryptography>=51.0.1",
+    "msgpack>=1.1.0",
+    "lz4>=4.4.0",
     "qrcode>=7.0",
     "textual>=0.50",
     "rich>=13.0",
@@ -45,5 +47,6 @@ select = ["E", "F", "W", "I"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 pythonpath = ["src"]

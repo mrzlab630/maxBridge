@@ -6,6 +6,8 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Any
 
+from maxbridge.utils.logger import redact_secrets
+
 
 @dataclass
 class ErrorRecord:
@@ -103,9 +105,9 @@ class StatsCollector:
         self._errors.append(ErrorRecord(
             timestamp=time.time(),
             kind=kind,
-            account_id=account_id,
-            method=method,
-            error=error,
+            account_id=redact_secrets(account_id),
+            method=redact_secrets(method),
+            error=redact_secrets(error),
         ))
 
     def record_ipc_connection(self) -> None:
@@ -205,4 +207,4 @@ class StatsLogHandler(logging.Handler):
         except Exception:
             self.handleError(record)
             return
-        self._stats.record_log_error(record.name, rendered)
+        self._stats.record_log_error(record.name, redact_secrets(rendered))

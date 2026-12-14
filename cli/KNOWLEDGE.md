@@ -331,3 +331,40 @@ Update rule:
   - Confirmed from live IPC history and `vkmax`: `DOWNLOAD_VIDEO` payload is `{chatId, messageId, videoId}`.
   - `DOWNLOAD_FILE` still uses `{chatId, messageId, fileId}`.
   - Video download responses can contain format keys instead of `payload.url`; ignore `cache` and `EXTERNAL`, then use the first concrete format URL.
+
+## [2026-12-14] MAX and Telegram Protocol Refresh
+
+This refresh supersedes the older endpoint and wire-format observations above. It is the
+Phase 1 migration baseline, not a description of the current Phase 0 adapter.
+
+### Unofficial MAX user-account transport
+
+- `wss://ws-api.oneme.ru/websocket` is dead (NXDOMAIN / connection reset). The live
+  WebSocket is `wss://api.oneme.ru/websocket`; the TCP fallback is `api2.oneme.ru:443`.
+- MAX replaced legacy JSON text frames (`ver=11`) with binary `proto=10`: a 10-byte
+  big-endian header, a signed `int16` `seq`, and a MsgPack body. Big integers use
+  `ExtType(1)`; compressed payloads use LZ4 block compression. An empty body is `{}`.
+- Web client fingerprint: `appVersion: 26.11.9`, `Chrome/152.0.0.0`, and `sec-ch-ua*`
+  client hints. The hello also includes `pushDeviceType: WEBPUSH`, `isPwa: False`,
+  and `clientSessionId`.
+- Photo upload (`opcode 80`): request `{"count": 1, "profile": False}`; the response
+  gives `payload.url`, and the HTTP upload result gives `photos[id].token`.
+- File upload (`opcode 87`): send `name`, `size`, `ext`, and `"count": 1`; use
+  `payload.info[0]` from the response and wait for `opcode 136` (`NOTIF_ATTACH`).
+
+### Official MAX Bot API (separate from the user-account transport)
+
+- June 2026: `GET /chats` was removed.
+- July 2026: the API moved to `platform-api2.max.ru`, which uses Russian Mintsifra CA
+  certificates.
+- September 2026: `POST /chats/{chatId}/members` was restricted.
+- November 2026: errors gained a structured `code`, the
+  `bot_admin_permissions_changed` update was added, and the `user` field was removed
+  from the `bot_added` update.
+
+### Telegram and packaging
+
+- Telegram Bot API deprecated `disable_web_page_preview`; use
+  `link_preview_options: {"is_disabled": True}` instead.
+- PyPI's `maxbridge 1.8.0` is unrelated. Always install from the local checkout with
+  `pip install -e .` or `pip install .` from `cli/`; never `pip install -U maxbridge`.

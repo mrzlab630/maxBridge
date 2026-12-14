@@ -3,6 +3,8 @@
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from textual.app import active_app
+
 from maxbridge.auth.encryption import TokenEncryptor
 from maxbridge.auth.session import Session
 from maxbridge.auth.token_auth import login_with_token
@@ -59,12 +61,16 @@ def load_session(aid: str, cfg: dict,
 
 async def connect_and_login(
     session: Session,
+    *,
+    config: dict | None = None,
 ) -> tuple[MaxClient, dict]:
     """Создать клиент, подключить, авторизовать.
 
     Возвращает (client, login_response). Вызывающий отвечает за disconnect.
     """
-    client = MaxClient()
+    if config is None:
+        config = getattr(active_app.get(None), "_config", None)
+    client = MaxClient(config=config)
     await client.connect()
     resp = await login_with_token(client, session)
     return client, resp

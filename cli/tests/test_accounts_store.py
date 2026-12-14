@@ -1,5 +1,6 @@
 """Тесты хранения аккаунтов."""
 
+import json
 import os
 
 from maxbridge.tui.accounts_store import (
@@ -51,8 +52,8 @@ class TestAccountsStore:
         config_accounts = {"default": {"phone": "123"}}
         save_accounts(config_accounts, config_accounts, path)
         # Файл должен содержать пустой dict
-        import json
-        data = json.loads(open(path).read())
+        with open(path, encoding="utf-8") as file:
+            data = json.load(file)
         assert data == {}
 
     def test_add_account(self, tmp_dir):

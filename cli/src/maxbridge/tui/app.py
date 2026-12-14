@@ -42,6 +42,24 @@ def _local_config_path() -> Path:
     return _runtime_root() / "config/local.yaml"
 
 
+def _find_daemon_pid(pid_file: str) -> int | None:
+    for path in (Path(pid_file), _runtime_root() / "data/maxbridge.pid"):
+        try:
+            pid = int(path.read_text().strip())
+        except (OSError, ValueError):
+            continue
+        if pid <= 0:
+            continue
+        try:
+            os.kill(pid, 0)
+        except PermissionError:
+            return pid  # The process exists but belongs to another user.
+        except (ProcessLookupError, OverflowError):
+            continue
+        return pid
+    return None
+
+
 def _daemon_log_path() -> Path:
     return _runtime_root() / "logs/maxbridge-tui-daemon.log"
 
@@ -228,19 +246,13 @@ class MaxBridgeTUI(App):
     # ── Статус ──────────────────────────────────────────
 
     def _daemon_pid(self) -> int | None:
-        try:
-            pid = int(Path(self._pid_file).read_text().strip())
-            os.kill(pid, 0)
-            return pid
-        except (FileNotFoundError, ValueError, ProcessLookupError,
-                PermissionError):
-            return None
+        return _find_daemon_pid(self._pid_file)
 
     def _update_status(self) -> None:
         pid = self._daemon_pid()
         sessions = sum(
-            1 for cfg in self._accounts_cfg.values()
-            if session_exists("x", cfg)
+            1 for aid, cfg in self._accounts_cfg.items()
+            if session_exists(aid, cfg)
         )
         tick = self._pulse_tick
 

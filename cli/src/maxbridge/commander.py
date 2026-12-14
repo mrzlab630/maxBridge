@@ -16,6 +16,9 @@ from maxbridge.cache.entity_cache import _extract_user_name
 from maxbridge.config import get_nested, load_config
 from maxbridge.protocol.errors import MaxApiError, MaxConnectionError
 from maxbridge.protocol.max_client import MaxClient
+from maxbridge.tui.accounts_store import load_accounts
+from maxbridge.tui.app import _find_daemon_pid
+from maxbridge.tui.screens.chat_list import _resolve_dialog_titles
 from maxbridge.utils.constants import Opcode
 
 # ANSI colors
@@ -51,18 +54,21 @@ class Commander:
         self._encryptor = TokenEncryptor(str(self._data_dir / "master.key"))
         self._encryptor.ensure_key()
         self._pid_file = get_nested(config, "daemon.pid_file", "/tmp/maxbridge.pid")
-        self._accounts_cfg = config.get("accounts", {})
-        if not self._accounts_cfg:
+        accounts_cfg = config.get("accounts", {})
+        if not accounts_cfg:
             max_cfg = config.get("max", {})
             if max_cfg:
-                self._accounts_cfg = {"default": max_cfg}
+                accounts_cfg = {"default": max_cfg}
+        runtime_root = Path(getattr(config, "runtime_root", Path.cwd()))
+        self._accounts_cfg = load_accounts(accounts_cfg, runtime_root / "data/accounts.json")
 
     # ── Daemon control ──────────────────────────────────────
 
     def cmd_start(self) -> None:
         """Start the daemon in background."""
-        if self._daemon_pid():
-            _p(f"{C_YELLOW}Daemon already running (PID {self._daemon_pid()}){C_RESET}")
+        pid = self._daemon_pid()
+        if pid:
+            _p(f"{C_YELLOW}Daemon already running (PID {pid}){C_RESET}")
             return
         _p(f"{C_DIM}Starting daemon...{C_RESET}")
         subprocess.Popen(
@@ -95,10 +101,6 @@ class Commander:
             _p(f"{C_YELLOW}Daemon still running — try 'kill {pid}'{C_RESET}")
         except ProcessLookupError:
             _p(f"{C_DIM}Process already gone{C_RESET}")
-            try:
-                Path(self._pid_file).unlink()
-            except FileNotFoundError:
-                pass
 
     def cmd_restart(self) -> None:
         """Restart the daemon."""
@@ -127,12 +129,7 @@ class Commander:
 
     def _daemon_pid(self) -> int | None:
         """Read PID from file and verify process exists."""
-        try:
-            pid = int(Path(self._pid_file).read_text().strip())
-            os.kill(pid, 0)  # check if alive
-            return pid
-        except (FileNotFoundError, ValueError, ProcessLookupError, PermissionError):
-            return None
+        return _find_daemon_pid(self._pid_file)
 
     # ── Session management ──────────────────────────────────
 
@@ -198,7 +195,7 @@ class Commander:
         _p(f"{C_GREEN}[{aid}] Session removed{C_RESET}")
 
     async def _do_qr_auth(self, session: Session) -> None:
-        client = MaxClient()
+        client = MaxClient(config=self._config)
         try:
             await client.connect()
             await authenticate_qr(client, session)
@@ -225,11 +222,12 @@ class Commander:
 
         if not chat_id_str:
             chat_id_str = input("  Chat ID: ").strip()
-        if not chat_id_str.isdigit():
+        try:
+            chat_id = int(chat_id_str)
+        except ValueError:
             _p(f"{C_RED}Invalid chat ID{C_RESET}")
             return
 
-        chat_id = int(chat_id_str)
         aid = account_id or self._pick_account("Which account?")
         if not aid:
             return
@@ -244,40 +242,29 @@ class Commander:
         client, session = self._connect_account(account_id)
         try:
             await client.connect()
-            await client.login_by_token(session.token, session.device_id)
-
-            # Get recent chats from login response sync data
-            await client.invoke_method(
-                opcode=Opcode.GET_HISTORY,
-                payload={"chatId": 0, "from": 0, "forward": 0, "backward": 0,
-                         "getMessages": False},
-            )
-            # Alternatively use opcode 48 to resolve known chats
-            # For now fetch via the initial login chatsSync
-            # The login response already has chats — let's use opcode 49
-            # with chatId=0 which returns recent dialogs list
+            response = await client.login_by_token(session.token, session.device_id)
+            payload = response.get("payload") or {}
 
             _p(f"\n{C_BOLD}  Chats for [{account_id}]:{C_RESET}\n")
-            _p(f"  {C_DIM}(Fetching from login sync data...){C_RESET}")
+            chats = sorted(
+                (
+                    chat for chat in payload.get("chats") or []
+                    if chat.get("id") or chat.get("chatId")
+                ),
+                key=lambda chat: chat.get("lastEventTime") or 0,
+                reverse=True,
+            )
+            dialog_titles = await _resolve_dialog_titles(client, chats, payload)
+            for chat in chats:
+                chat_id = chat.get("id") or chat["chatId"]
+                chat_type = chat.get("type", "?")
+                title = chat.get("title") or chat.get("name") or dialog_titles.get(chat_id)
+                _p(f"    {C_CYAN}{title or chat_id}{C_RESET} ({chat_type}) [id:{chat_id}]")
 
-            # Login response sends chats as part of sync
-            # We need to listen for incoming packets
-            chats_received = []
-
-            async def capture(cli, pkt):
-                p = pkt.get("payload", {})
-                if pkt.get("opcode") == 128:
-                    chats_received.append(p)
-
-            client.set_packet_callback(capture)
-            await asyncio.sleep(2)  # wait for sync packets
-
-            # Try explicit chat list request
-            # MAX doesn't have a "list all chats" opcode,
-            # but we can check what came during login sync
-            # The chats come as part of opcode 19 response
-            _p(f"\n  {C_DIM}Use 'open <chat_id>' to enter a chat.{C_RESET}")
-            _p(f"  {C_DIM}Chat IDs are visible in incoming messages.{C_RESET}\n")
+            if chats:
+                _p(f"\n  {C_DIM}Use 'open <chat_id>' to enter a chat.{C_RESET}\n")
+            else:
+                _p(f"    {C_DIM}No chats found.{C_RESET}\n")
 
         finally:
             await client.disconnect()
@@ -305,16 +292,16 @@ class Commander:
             # Load history
             hist_resp = await client.invoke_method(
                 opcode=Opcode.GET_HISTORY,
-                payload={"chatId": chat_id, "from": 0, "forward": 0,
+                payload={"chatId": chat_id, "from": int(time.time() * 1000), "forward": 0,
                          "backward": 20, "getMessages": True},
             )
             messages = (hist_resp.get("payload") or {}).get("messages", [])
+            names = {}
             if messages:
                 _p(f"  {C_DIM}--- Last {len(messages)} messages ---{C_RESET}")
                 # Resolve sender names
                 sender_ids = {m.get("sender") for m in messages
                               if isinstance(m.get("sender"), int)}
-                names = {}
                 if sender_ids:
                     ur = await client.invoke_method(
                         opcode=Opcode.RESOLVE_USERS,
@@ -369,7 +356,7 @@ class Commander:
         session = Session(sess_path, self._encryptor)
         if not session.load():
             raise RuntimeError(f"No session for '{account_id}'. Run 'auth' first.")
-        return MaxClient(), session
+        return MaxClient(config=self._config), session
 
     # ── Helpers ─────────────────────────────────────────────
 

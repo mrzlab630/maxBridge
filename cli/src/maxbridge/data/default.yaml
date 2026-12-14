@@ -25,19 +25,21 @@ security:
 max_client:
   # Unofficial MAX user-account WebSocket surface.
   # Keep defaults unless a fresh research pass confirms a protocol move.
-  ws_host: "wss://ws-api.oneme.ru/websocket"
+  ws_host: "wss://api.oneme.ru/websocket"
   ws_origin: "https://web.max.ru"
-  user_agent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-  rpc_version: 11
-  app_version: "26.2.2"
+  user_agent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36"
+  rpc_version: 10
+  app_version: "26.11.9"
   keepalive_interval: 30
   keepalive_timeout: 15
   hello:
     device_type: "WEB"
-    locale: "ru_RU"
-    device_locale: "ru-RU"
+    push_device_type: "WEBPUSH"
+    locale: "ru"
+    device_locale: "ru"
     os_version: "Linux"
-    device_name: "maxBridge"
+    device_name: "Google Chrome 152.0"
+    is_pwa: false
     screen: "1920x1080 1.0x"
     timezone: "Europe/Moscow"
 

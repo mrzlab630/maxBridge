@@ -3,16 +3,50 @@
 import asyncio
 import logging
 import os
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from websockets.exceptions import WebSocketException
 
 from maxbridge.auth.session import Session
 from maxbridge.auth.token_auth import login_with_token
-from maxbridge.protocol.errors import MaxApiError, MaxAuthRequiredError
+from maxbridge.protocol.errors import MaxApiError, MaxAuthRequiredError, MaxConnectionError
 
 
 class TestTokenAuth:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("error", [
+        OSError("invalid token"),
+        TimeoutError("token expired"),
+        MaxConnectionError("unauthorized"),
+        WebSocketException("login.token"),
+        RuntimeError("invalid or expired certificate"),
+        RuntimeError("forbidden"),
+        MaxApiError("auth.code.invalid", "Invalid SMS code"),
+        MaxApiError("auth.request.forbidden", "Unauthorized from this location"),
+    ])
+    async def test_unrelated_errors_do_not_clear_session(self, error):
+        session = MagicMock(device_id="device", token="token")
+        client = MagicMock(login_by_token=AsyncMock(side_effect=error))
+
+        with pytest.raises(RuntimeError, match="transient error") as raised:
+            await login_with_token(client, session)
+
+        assert raised.value.__cause__ is error
+        session.clear.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("code", ["auth.token.invalid", "auth.unauthorized"])
+    async def test_typed_rejection_clears_session_by_code(self, code):
+        session = MagicMock(device_id="device", token="token")
+        client = MagicMock(login_by_token=AsyncMock(side_effect=MaxApiError(code, "Rejected")))
+
+        with pytest.raises(MaxAuthRequiredError):
+            await login_with_token(client, session)
+
+        session.clear.assert_called_once_with()
+
     @pytest.mark.asyncio
     async def test_successful_login_backfills_encrypted_identity(self, tmp_dir, encryptor):
         path = os.path.join(tmp_dir, "legacy.session")
@@ -38,14 +72,14 @@ class TestTokenAuth:
         path = os.path.join(tmp_dir, "unknown-identity.session")
         session = Session(path, encryptor)
         session.save("dev123", "tok123")
-        before = open(path, "rb").read()
+        before = Path(path).read_bytes()
         client = MagicMock()
         client.login_by_token = AsyncMock(return_value={"payload": {}})
 
         await login_with_token(client, session)
 
         assert session.max_contact_id is None
-        assert open(path, "rb").read() == before
+        assert Path(path).read_bytes() == before
 
     @pytest.mark.asyncio
     async def test_invalid_token_clears_session_and_raises_auth_required(self, tmp_dir,
@@ -123,7 +157,7 @@ class TestTokenAuth:
         path = os.path.join(tmp_dir, "preserved-rejected.session")
         session = Session(path, encryptor)
         session.save("dev123", "tok123")
-        before = open(path, "rb").read()
+        before = Path(path).read_bytes()
         client = MagicMock()
         client.login_by_token = AsyncMock(side_effect=RuntimeError("token expired"))
 
@@ -135,4 +169,4 @@ class TestTokenAuth:
             )
 
         assert session.exists()
-        assert open(path, "rb").read() == before
+        assert Path(path).read_bytes() == before

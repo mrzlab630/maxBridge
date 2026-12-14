@@ -3,6 +3,8 @@
 import asyncio
 import logging
 
+from rich.markup import escape
+from rich.text import Text
 from textual import on, work
 from textual.app import ComposeResult
 from textual.binding import Binding
@@ -12,9 +14,15 @@ from textual.widgets import Input, Label, OptionList
 from textual.widgets.option_list import Option
 
 from maxbridge.auth.session import Session
-from maxbridge.cache.entity_cache import _extract_user_name
+from maxbridge.protocol.max_client import MaxClient
 from maxbridge.tui.helpers import connect_and_login
-from maxbridge.tui.screens.chat_view import ChatViewScreen
+from maxbridge.tui.screens.chat_view import (
+    ChatViewScreen,
+    _contact_names,
+    _dialog_participant_ids,
+    _parse_user_id,
+    _resolve_user_names,
+)
 from maxbridge.tui.styles import CYBERPUNK_CSS
 from maxbridge.utils.constants import Opcode
 from maxbridge.utils.logger import redact_secrets
@@ -23,8 +31,42 @@ TEXT_PREVIEW_LEN = 40
 logger = logging.getLogger("maxbridge.tui.chat_list")
 
 
+async def _resolve_dialog_titles(
+    client: MaxClient, chats: list[dict], login_payload: dict,
+) -> dict[int, str]:
+    """Resolve display titles for unnamed dialogs in a login chat list."""
+    profile_contact = (login_payload.get("profile") or {}).get("contact") or {}
+    my_id = _parse_user_id(profile_contact.get("id"))
+    contact_names = _contact_names(login_payload.get("contacts") or [])
+    dialog_participants = {
+        chat_id: _dialog_participant_ids(chat)
+        for chat in chats
+        if (chat_id := chat.get("id") or chat.get("chatId"))
+        and chat.get("type") == "DIALOG"
+        and not (chat.get("title") or chat.get("name"))
+    }
+    peer_ids = {
+        pid for participants in dialog_participants.values()
+        for pid in participants if pid != my_id
+    }
+    await _resolve_user_names(client, peer_ids, contact_names)
+
+    titles: dict[int, str] = {}
+    for chat_id, participants in dialog_participants.items():
+        peer_id = next((pid for pid in participants if pid != my_id), None)
+        if peer_id is not None:
+            titles[chat_id] = contact_names.get(peer_id, f"User {peer_id}")
+        else:
+            titles[chat_id] = "Избранное" if participants else "DM"
+    return titles
+
+
 class ChatListScreen(Screen):
-    CSS = CYBERPUNK_CSS
+    CSS = CYBERPUNK_CSS + """
+    #join-row { height: 3; padding: 0 1; }
+    #join-input { width: 1fr; }
+    #join-btn { width: auto; min-width: 20; }
+    """
 
     BINDINGS = [
         Binding("escape", "go_back", "Назад"),
@@ -41,15 +83,10 @@ class ChatListScreen(Screen):
         self._types: dict[int, str] = {}
         self._last_texts: dict[int, str] = {}
         self._client = None
-
-    CSS = CYBERPUNK_CSS + """
-    #join-row { height: 3; padding: 0 1; }
-    #join-input { width: 1fr; }
-    #join-btn { width: auto; min-width: 20; }
-    """
+        self._disconnect_task: asyncio.Task[None] | None = None
 
     def compose(self) -> ComposeResult:
-        yield Label(f"  📋 КАНАЛЫ И ЧАТЫ [{self._aid}]", classes="screen-title")
+        yield Label(Text(f"  📋 КАНАЛЫ И ЧАТЫ [{self._aid}]"), classes="screen-title")
         with Horizontal(id="join-row"):
             yield Input(
                 placeholder="📥 Ссылка: https://max.ru/join/...",
@@ -115,8 +152,9 @@ class ChatListScreen(Screen):
                 payload={"link": f"join/{hash_part}"}, timeout=10)
             payload = resp.get("payload") or {}
             if payload.get("error"):
+                message = redact_secrets(payload.get("localizedMessage") or payload["error"])
                 self.notify(
-                    f"❌ {payload.get('localizedMessage') or payload['error']}",
+                    f"❌ {escape(message)}",
                     severity="error")
                 return
             resp2 = await self._client.invoke_method(
@@ -124,8 +162,9 @@ class ChatListScreen(Screen):
                 payload={"link": f"join/{hash_part}"}, timeout=10)
             p2 = resp2.get("payload") or {}
             if p2.get("error"):
+                message = redact_secrets(p2.get("localizedMessage") or p2["error"])
                 self.notify(
-                    f"❌ {p2.get('localizedMessage') or p2['error']}",
+                    f"❌ {escape(message)}",
                     severity="error")
             else:
                 self.notify("✅ Подписка оформлена!", severity="information")
@@ -135,29 +174,34 @@ class ChatListScreen(Screen):
                 self._load_chats()
         except Exception as e:
             logger.exception("Failed to join a MAX chat for account '%s'", self._aid)
-            self.notify(f"❌ {redact_secrets(e)}", severity="error")
+            self.notify(f"❌ {escape(redact_secrets(e))}", severity="error")
 
     def _disconnect(self) -> None:
         if self._client:
-            asyncio.ensure_future(self._client.disconnect())
+            self._disconnect_task = asyncio.create_task(self._client.disconnect())
             self._client = None
+
+    async def on_unmount(self) -> None:
+        self._disconnect()
+        if self._disconnect_task:
+            await self._disconnect_task
 
     def _render_list(self) -> None:
         ol = self.query_one("#chat-list-view", OptionList)
         highlighted = ol.highlighted
         ol.clear_options()
         for cid in self._chat_ids:
-            ctype = self._types.get(cid, "?")
-            title = self._titles.get(cid, str(cid))
+            ctype = escape(f"{self._types.get(cid, '?'):8}")
+            title = self._titles.get(cid) or str(cid)
             last_text = self._last_texts.get(cid, "")
             new = self._unread.get(cid, 0)
-            badge = f" [bold red]({new})[/bold red]" if new else ""
-            ol.add_option(Option(
-                f"[magenta]{ctype:8}[/magenta] "
-                f"[cyan]{title}[/cyan]{badge}\n"
-                f"         [dim]{last_text}[/dim]",
-                id=str(cid),
-            ))
+            badge = f" [bold red]({escape(str(new))})[/bold red]" if new else ""
+            prompt = Text.from_markup(
+                f"[magenta]{ctype}[/magenta] "
+                f"[cyan]{escape(title)}[/cyan]{badge}\n"
+                f"         [dim]{escape(last_text)}[/dim]",
+            )
+            ol.add_option(Option(prompt, id=str(cid)))
         if highlighted is not None and highlighted < len(self._chat_ids):
             ol.highlighted = highlighted
 
@@ -167,20 +211,18 @@ class ChatListScreen(Screen):
         ol.clear_options()
         ol.add_option(Option("[dim]⏳ Загрузка...[/dim]", id="loading"))
         try:
-            self._client, login_resp = await connect_and_login(self._session)
+            if self._disconnect_task:
+                await asyncio.shield(self._disconnect_task)
+                self._disconnect_task = None
+            self._client, login_resp = await connect_and_login(
+                self._session, config=getattr(self.app, "_config", None),
+            )
             lp = login_resp.get("payload") or {}
-            my_id = lp.get("profile", {}).get("contact", {}).get("id")
 
-            # Имена контактов
-            contact_names: dict[int, str] = {}
-            for c in lp.get("contacts", []):
-                uid = c.get("id") or c.get("userId")
-                if uid:
-                    contact_names[uid] = _extract_user_name(c) or str(uid)
-
-            chats_data = lp.get("chats", [])
+            chats_data = lp.get("chats") or []
             chats_data.sort(
                 key=lambda c: c.get("lastEventTime", 0), reverse=True)
+            dialog_titles = await _resolve_dialog_titles(self._client, chats_data, lp)
 
             self._chat_ids.clear()
             for chat in chats_data:
@@ -188,14 +230,7 @@ class ChatListScreen(Screen):
                 if not cid:
                     continue
                 ctype = chat.get("type", "?")
-                title = chat.get("title") or chat.get("name", "")
-                if not title and ctype == "DIALOG":
-                    for pid_str in chat.get("participants", {}):
-                        pid = int(pid_str) if str(pid_str).isdigit() else 0
-                        if pid and pid != my_id:
-                            title = contact_names.get(pid, f"User {pid}")
-                            break
-                    title = title or "DM"
+                title = chat.get("title") or chat.get("name") or dialog_titles.get(cid, "")
                 last_msg = chat.get("lastMessage", {})
                 last_text = (last_msg.get("text", "") or "")[:TEXT_PREVIEW_LEN]
                 self._chat_ids.append(cid)
@@ -230,5 +265,5 @@ class ChatListScreen(Screen):
             logger.exception("Failed to load MAX chats for account '%s'", self._aid)
             ol.clear_options()
             ol.add_option(
-                Option(f"[red]❌ Ошибка: {redact_secrets(e)}[/red]")
+                Option(Text.from_markup(f"[red]❌ Ошибка: {escape(redact_secrets(e))}[/red]"))
             )

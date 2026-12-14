@@ -18,7 +18,7 @@ class Account:
     """Represents a single authenticated MAX account."""
 
     def __init__(self, account_id: str, config: dict[str, Any],
-                 encryptor: TokenEncryptor) -> None:
+                 encryptor: TokenEncryptor, *, app_config: dict[str, Any] | None = None) -> None:
         self.account_id = account_id
         self._config = config
         self._phone = config.get("phone", "")
@@ -30,6 +30,7 @@ class Account:
             session=self._session,
             reconnect_delay=config.get("reconnect_delay", 5),
             max_retries=config.get("reconnect_max_retries", 10),
+            config=app_config,
         )
 
     @property

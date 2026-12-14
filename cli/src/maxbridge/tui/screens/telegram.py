@@ -1,6 +1,7 @@
 """Экран настроек Telegram оповещений."""
 
 import logging
+from dataclasses import replace
 
 import aiohttp
 from textual import on, work
@@ -91,12 +92,18 @@ class TelegramScreen(Screen):
         self._log(f"Оповещения {state}")
 
     def _save(self) -> bool:
-        self._config.bot_token = self.query_one(
-            "#tg-token", Input).value.strip()
-        self._config.chat_id = self.query_one(
-            "#tg-chat-id", Input).value.strip()
+        bot_token = self.query_one("#tg-token", Input).value.strip()
+        chat_id = self.query_one("#tg-chat-id", Input).value.strip()
+        allowed = self._config.allowed_chat_ids or []
+        if not allowed or set(allowed) == {self._config.chat_id}:
+            allowed = [chat_id] if chat_id else []
+        elif chat_id and chat_id not in allowed:
+            allowed = [*allowed, chat_id]
+        config = replace(
+            self._config, bot_token=bot_token, chat_id=chat_id, allowed_chat_ids=allowed,
+        )
         try:
-            save_telegram_config(self._config)
+            save_telegram_config(config)
         except Exception as exc:
             logger.exception("Failed to save Telegram settings")
             error_type = type(exc).__name__
@@ -106,6 +113,7 @@ class TelegramScreen(Screen):
                 severity="error",
             )
             return False
+        self._config = config
         self._log("💾 Настройки сохранены")
         self.notify("💾 Сохранено", severity="information")
         return True

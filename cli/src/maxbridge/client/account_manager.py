@@ -1,11 +1,13 @@
 """Multi-account manager — registry of MAX accounts with lifecycle control."""
 
 import asyncio
+import contextlib
 import logging
 from typing import Any, Callable
 
 from maxbridge.auth.encryption import TokenEncryptor
 from maxbridge.auth.identity import (
+    DuplicateMaxIdentityError,
     MaxIdentityUnavailableError,
     normalize_max_contact_id,
 )
@@ -20,8 +22,9 @@ logger = logging.getLogger("maxbridge.client.account_manager")
 class AccountManager:
     """Manages multiple MAX accounts — connect, disconnect, route events."""
 
-    def __init__(self, encryptor: TokenEncryptor) -> None:
+    def __init__(self, encryptor: TokenEncryptor, *, config: dict[str, Any] | None = None) -> None:
         self._encryptor = encryptor
+        self._config = config
         self._accounts: dict[str, Account] = {}
         self._packet_callbacks: dict[str, PacketHandler] = {}
         self._account_states: dict[str, dict[str, Any]] = {}
@@ -58,7 +61,7 @@ class AccountManager:
         if account_id in self._accounts:
             raise ValueError(f"Account '{account_id}' already registered")
 
-        account = Account(account_id, config, self._encryptor)
+        account = Account(account_id, config, self._encryptor, app_config=self._config)
         if self._on_fatal_callback:
             account.connection.set_on_fatal(self._on_fatal_callback)
         if self._on_auth_required_callback:
@@ -133,6 +136,51 @@ class AccountManager:
             if candidate == identity:
                 return account_id
         return None
+
+    async def activate_reauthenticated_account(self, account_id: str) -> None:
+        """Connect a newly saved session through normal producer arbitration."""
+        account = self.require(account_id)
+        identity = normalize_max_contact_id(account.session.max_contact_id)
+        if identity is None:
+            raise MaxIdentityUnavailableError("MAX не вернул проверенный идентификатор профиля")
+
+        duplicate_of = await self.find_duplicate_account(identity, exclude_account_id=account_id)
+        async with self._arbitration_lock:
+            if duplicate_of is not None:
+                account.session.clear()
+                self._session_accounts.discard(account_id)
+                self._set_state(account_id, "duplicate", duplicate_of)
+                account.connection.set_producer_enabled(False)
+                raise DuplicateMaxIdentityError(account_id, duplicate_of)
+
+            previous_state = self._account_states[account_id]
+            had_session = account_id in self._session_accounts
+            self._session_accounts.add(account_id)
+            self._set_state(account_id, "pending")
+            self._bind_reconnect_lifecycle(account_id, account)
+
+        connected = False
+        try:
+            await account.connect()
+            connected = True
+            disposition = await self._authenticated(account_id)
+        except (Exception, asyncio.CancelledError) as exc:
+            if connected:
+                with contextlib.suppress(Exception):
+                    await account.disconnect()
+            async with self._arbitration_lock:
+                if isinstance(exc, MaxAuthRequiredError):
+                    self._session_accounts.discard(account_id)
+                    self._set_state(account_id, "auth_required")
+                else:
+                    if not had_session:
+                        self._session_accounts.discard(account_id)
+                    self._account_states[account_id] = previous_state
+            raise
+
+        if disposition == "rejected":
+            await account.disconnect()
+            raise RuntimeError(f"Account '{account_id}' was rejected by MAX identity arbitration")
 
     async def connect_all(self) -> None:
         """Sequentially connect accounts and activate first-wins producers."""

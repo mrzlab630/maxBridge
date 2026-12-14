@@ -3,6 +3,8 @@
 import asyncio
 import contextlib
 import logging
+import random
+import time
 from collections.abc import Awaitable
 from typing import Any, Callable, Literal
 
@@ -22,8 +24,9 @@ class MaxConnection:
     """Manages the MaxClient lifecycle: connect, auth, reconnect, heartbeat."""
 
     def __init__(self, session: Session, reconnect_delay: int = 5,
-                 max_retries: int = 10) -> None:
+                 max_retries: int = 10, config: dict[str, Any] | None = None) -> None:
         self._session = session
+        self._config = config
         self._reconnect_delay = reconnect_delay
         self._max_retries = max_retries
         self._client: MaxClient | None = None
@@ -62,9 +65,12 @@ class MaxConnection:
         """Set manager approval hook for each successful reconnect login."""
         self._on_reconnect_authenticated_callback = callback
 
+    def _new_client(self) -> MaxClient:
+        return MaxClient(config=self._config) if self._config is not None else MaxClient()
+
     async def create_raw_client(self) -> MaxClient:
         """Create and connect a raw MaxClient (for initial SMS auth)."""
-        client = MaxClient()
+        client = self._new_client()
         await client.connect()
         self._client = client
         return client
@@ -79,7 +85,7 @@ class MaxConnection:
         """Create client, connect, authenticate with saved token."""
         self._shutdown_requested = False
         self._producer_enabled = False
-        self._client = MaxClient()
+        self._client = self._new_client()
         try:
             await self._client.connect()
             await login_with_token(self._client, self._session)
@@ -87,7 +93,7 @@ class MaxConnection:
             await self._cleanup_failed_client()
             self._notify_auth_required(exc)
             raise
-        except Exception:
+        except (Exception, asyncio.CancelledError):
             await self._cleanup_failed_client()
             raise
         self._connected = True
@@ -106,11 +112,13 @@ class MaxConnection:
 
     def set_producer_enabled(self, enabled: bool) -> None:
         """Gate packet delivery until manager identity arbitration approves it."""
-        if self._producer_enabled == enabled:
-            return
+        was_enabled = self._producer_enabled
         self._producer_enabled = enabled
-        if enabled and self._client and self._packet_callback:
-            self._client.set_packet_callback(self._packet_callback)
+        if self._client is not None:
+            if not enabled:
+                self._client.set_packet_callback(None)
+            elif not was_enabled and self._packet_callback:
+                self._client.set_packet_callback(self._packet_callback)
 
     async def disconnect(self) -> None:
         self._shutdown_requested = True
@@ -145,20 +153,23 @@ class MaxConnection:
     async def send_message(self, chat_id: int, text: str,
                            **kwargs) -> dict[str, Any]:
         """Send a text message."""
-        message: dict[str, Any] = {"text": text}
+        message: dict[str, Any] = {
+            "text": text,
+            "cid": int(time.time() * 1000) * 1000 + random.randint(0, 999),
+            "elements": [],
+        }
         attaches = kwargs.get("attaches")
         if attaches:
             message["attaches"] = attaches
         return await self.client.invoke_method(
             opcode=Opcode.SEND_MESSAGE,
-            payload={"chatId": chat_id, "message": message},
+            payload={"chatId": chat_id, "message": message, "notify": True},
         )
 
     async def get_chat_history(self, chat_id: int, count: int = 30,
                                from_cid: int | None = None) -> dict[str, Any]:
         """Fetch history. from_cid=None uses current time as anchor."""
         if from_cid is None:
-            import time
             from_cid = int(time.time() * 1000)
         return await self.client.invoke_method(
             opcode=Opcode.GET_HISTORY,
@@ -221,14 +232,12 @@ class MaxConnection:
         self._connected = False
         self._producer_enabled = False
 
-        if self._client:
-            try:
-                await self._client.disconnect()
-            except Exception:
-                pass
-            self._client = None
-
         try:
+            if self._client is not None:
+                with contextlib.suppress(Exception):
+                    await self._client.disconnect()
+                self._client = None
+
             for attempt in range(1, self._max_retries + 1):
                 if self._shutdown_requested:
                     return
@@ -242,28 +251,23 @@ class MaxConnection:
 
                 client: MaxClient | None = None
                 try:
-                    client = MaxClient()
+                    client = self._new_client()
                     await client.connect()
                     await login_with_token(client, self._session)
 
                     if self._shutdown_requested:
-                        await client.disconnect()
                         return
 
                     disposition = await self._reconnect_disposition()
                     if self._shutdown_requested:
-                        await client.disconnect()
                         return
                     if disposition == "rejected":
-                        await client.disconnect()
                         logger.warning("Reconnected session rejected by account manager")
                         return
 
-                    self._client = client
-                    self._connected = True
                     client.set_reconnect_callback(self._request_reconnect)
-                    self._producer_enabled = disposition == "approved"
-                    if self._producer_enabled and self._packet_callback:
+                    producer_enabled = disposition == "approved"
+                    if producer_enabled and self._packet_callback:
                         client.set_packet_callback(self._packet_callback)
 
                     if disposition == "pending":
@@ -273,16 +277,12 @@ class MaxConnection:
                         )
                     else:
                         logger.info("Reconnected on attempt %d", attempt)
+                    self._client = client
+                    self._connected = True
+                    self._producer_enabled = producer_enabled
                     return
-                except MaxAuthRequiredError as exc:
-                    if client is not None:
-                        try:
-                            await client.disconnect()
-                        except Exception:
-                            logger.debug("Disconnect error after auth failure", exc_info=True)
-                    self._notify_auth_required(exc)
-                    logger.warning("Reconnect stopped: authentication required")
-                    return
+                except MaxAuthRequiredError:
+                    raise
                 except Exception as exc:
                     logger.warning(
                         "Reconnect attempt %d/%d failed: %s: %s",
@@ -291,10 +291,17 @@ class MaxConnection:
                         exc.__class__.__name__,
                         exc,
                     )
+                finally:
+                    if client is not None and client is not self._client:
+                        with contextlib.suppress(Exception):
+                            await client.disconnect()
 
             logger.critical("Failed to reconnect after %d attempts", self._max_retries)
             if self._on_fatal_callback:
                 self._on_fatal_callback()
+        except MaxAuthRequiredError as exc:
+            self._notify_auth_required(exc)
+            logger.warning("Reconnect stopped: authentication required")
         finally:
             self._reconnecting = False
 

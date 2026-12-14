@@ -13,7 +13,7 @@ from maxbridge.telegram.config import (
     load_telegram_config_snapshot,
     save_telegram_config,
 )
-from maxbridge.telegram.forwarder import TelegramForwarder, TelegramLogHandler, _esc
+from maxbridge.telegram.forwarder import TelegramForwarder, TelegramLogHandler, _esc, truncate_html
 from maxbridge.utils.types import LinkedMessage, MessageStatus, UnifiedMessage
 
 
@@ -428,6 +428,16 @@ class TestEscapeHtml:
     def test_all(self):
         assert _esc("<a&b>") == "&lt;a&amp;b&gt;"
 
+    @pytest.mark.parametrize(("html", "limit", "expected"), [
+        ("<pre><code>abc&amp;def</code></pre>", 28, "<pre><code>abc</code></pre>"),
+        ("<b>abc</b><i>def</i>", 15, "<b>abc</b>"),
+        ('abc<a href="https://example.test/?x=1 > 0">link</a>', 20, "abc"),
+        ("abc&#x1F600;def", 9, "abc"),
+        ("<b>x</b>", 3, ""),
+    ])
+    def test_truncate_html_keeps_whole_tokens_and_balances_tags(self, html, limit, expected):
+        assert truncate_html(html, limit) == expected
+
 
 class TestFormatMessage:
     def _make_forwarder(self):
@@ -445,6 +455,12 @@ class TestFormatMessage:
         header = fw._format_header(msg)
         assert "<b>Иван</b>" in header
         assert "<b>Общий</b>" in header
+
+    def test_header_detects_accounts_registered_after_forwarder_construction(self):
+        fw = self._make_forwarder()
+        assert "[default]" not in fw._format_header(_msg())
+        fw._manager.account_ids.append("second")
+        assert "[default]" in fw._format_header(_msg())
 
     def test_format_edited(self):
         fw = self._make_forwarder()
@@ -713,7 +729,7 @@ class TestErrorNotifications:
         )
 
         assert result is True
-        fw._download.assert_awaited_once_with("https://x.com/video.mp4")
+        fw._download.assert_awaited_once_with("https://x.com/video.mp4", omit_origin=True)
         fw._tg_send_file.assert_awaited_once()
         args = fw._tg_send_file.await_args.args
         assert args[:4] == ("sendVideo", "video", b"video-bytes", "video.mp4")
@@ -740,7 +756,7 @@ class TestErrorNotifications:
         get_download_url.assert_awaited_once_with(
             account.connection, 123, "m-video", 42, "video",
         )
-        fw._download.assert_awaited_once_with("https://x.com/download/video.mp4")
+        fw._download.assert_awaited_once_with("https://x.com/download/video.mp4", omit_origin=True)
         args = fw._tg_send_file.await_args.args
         assert args[:4] == ("sendVideo", "video", b"video-bytes", "clip.mp4")
 
@@ -766,7 +782,7 @@ class TestErrorNotifications:
         get_download_url.assert_awaited_once_with(
             account.connection, 123, "m-file", 77, "file",
         )
-        fw._download.assert_awaited_once_with("https://x.com/download/doc.pdf")
+        fw._download.assert_awaited_once_with("https://x.com/download/doc.pdf", omit_origin=False)
         args = fw._tg_send_file.await_args.args
         assert args[:4] == ("sendDocument", "document", b"pdf-bytes", "doc.pdf")
 
@@ -802,3 +818,128 @@ class TestErrorNotifications:
         assert result is True
         fw._send_text.assert_called_once()
         assert "fatal startup error" in fw._send_text.call_args[0][0]
+
+    async def test_stop_cancels_running_and_drops_queued_alerts(self, tmp_path, monkeypatch):
+        fw, _, _ = _forwarder(
+            tmp_path, monkeypatch, TelegramConfig(enabled=True, bot_token="token", chat_id="chat"),
+        )
+        await fw.start()
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def send_alert(_text, *, title):
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+
+        fw.send_alert = AsyncMock(side_effect=send_alert)
+        fw.send_alert_nowait("running")
+        await asyncio.wait_for(started.wait(), timeout=1)
+        fw.send_alert_nowait("queued")
+        await fw.stop()
+
+        assert cancelled.is_set()
+        assert not fw._alert_tasks
+        fw.send_alert.assert_awaited_once()
+
+
+class TestTelegramRequests:
+    @pytest.fixture
+    def forwarder(self):
+        fw = TelegramForwarder(EventBus(), MagicMock())
+        fw._config = TelegramConfig(enabled=True, bot_token="token", chat_id="chat")
+        fw._http = MagicMock(closed=False)
+        return fw
+
+    @pytest.mark.parametrize("url", [
+        "file:///tmp/media",
+        "https:///missing-host",
+        "https://LOCALHOST./media",
+        "https://host.local/media",
+        "http://host.internal/media",
+        "http://127.0.0.1/media",
+        "http://2130706433/media",
+        "http://10.2.3.4/media",
+        "http://169.254.1.1/media",
+        "http://240.0.0.1/media",
+        "http://224.0.0.1/media",
+        "http://[::ffff:127.0.0.1]/media",
+    ])
+    async def test_download_rejects_local_targets_without_http(self, forwarder, url):
+        assert await forwarder._download(url) is None
+        forwarder._http.get.assert_not_called()
+
+    async def test_download_checks_redirect_target(self, forwarder):
+        response = MagicMock(status=302, headers={"Location": "http://host.internal/file"})
+        forwarder._http.get.return_value.__aenter__.return_value = response
+        assert await forwarder._download("https://cdn.example/video") is None
+        forwarder._http.get.assert_called_once()
+
+    @pytest.mark.parametrize("overflow", [False, True])
+    async def test_download_enforces_stream_cap_and_omits_video_origin(
+        self, forwarder, monkeypatch, overflow,
+    ):
+        monkeypatch.setattr(forwarder_module, "_FILE_LIMIT", 4)
+        response = MagicMock(status=200, content_length=None, read=AsyncMock())
+        read_chunks = []
+
+        async def chunks():
+            for chunk in [b"ab", b"cd"] + ([b"e", b"should not be read"] if overflow else []):
+                read_chunks.append(chunk)
+                yield chunk
+
+        response.content.iter_chunked.return_value = chunks()
+        forwarder._http.get.return_value.__aenter__.return_value = response
+
+        result = await forwarder._download("https://cdn.example/video", omit_origin=True)
+
+        assert result == (None if overflow else b"abcd")
+        assert len(read_chunks) == (3 if overflow else 2)
+        response.read.assert_not_awaited()
+        response.content.iter_chunked.assert_called_once_with(65536)
+        request = forwarder._http.get.call_args.kwargs
+        assert "Origin" not in request["headers"]
+        assert request["timeout"].total == 120
+
+    @pytest.mark.parametrize(("send_file", "retry_after", "second_status"), [
+        (False, 55, 200),
+        (True, 0, 200),
+        (False, 3, 429),
+        (True, 3, 429),
+    ])
+    async def test_rate_limit_retries_once(
+        self, forwarder, monkeypatch, send_file, retry_after, second_status,
+    ):
+        response = MagicMock(
+            status=429, json=AsyncMock(return_value={"parameters": {"retry_after": retry_after}}),
+        )
+        retry = MagicMock(status=second_status, text=AsyncMock(return_value="rate limited"))
+        first_request = MagicMock()
+        second_request = MagicMock()
+        first_request.__aenter__.return_value = response
+        second_request.__aenter__.return_value = retry
+        forwarder._http.post.side_effect = [first_request, second_request]
+
+        async def sleep(_delay):
+            first_request.__aexit__.assert_awaited_once()
+
+        pause = AsyncMock(side_effect=sleep)
+        monkeypatch.setattr(forwarder_module.asyncio, "sleep", pause)
+
+        if send_file:
+            result = await forwarder._tg_send_file(
+                "sendVideo", "video", b"bytes", "video.mp4", "hi",
+            )
+            first, second = [call.kwargs for call in forwarder._http.post.call_args_list]
+            assert first["data"] is not second["data"]
+            assert first["timeout"].total == second["timeout"].total == 120
+        else:
+            result = await forwarder._send_text("hi")
+            payload = forwarder._http.post.call_args.kwargs["json"]
+            assert payload["link_preview_options"] == {"is_disabled": True}
+            assert "disable_web_page_preview" not in payload
+        assert result is (second_status == 200)
+        assert forwarder._http.post.call_count == 2
+        pause.assert_awaited_once_with(max(1, min(30, retry_after)))

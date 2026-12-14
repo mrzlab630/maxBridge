@@ -1,7 +1,13 @@
 """Tests for JSON-RPC 2.0 protocol."""
 
+import asyncio
 import json
+from unittest.mock import AsyncMock, MagicMock
 
+import pytest
+
+from maxbridge.bridge.event_bus import EventBus
+from maxbridge.ipc.methods import RpcMethods
 from maxbridge.ipc.protocol import (
     JsonRpcError,
     make_error,
@@ -9,6 +15,37 @@ from maxbridge.ipc.protocol import (
     make_response,
     parse_request,
 )
+from maxbridge.ipc.server import IpcServer
+from maxbridge.ipc.stats import StatsCollector
+
+
+@pytest.mark.parametrize("continue_with_ping", [True, False])
+async def test_ipc_reader_drains_oversized_line_across_multiple_chunks(continue_with_ping):
+    bus = EventBus()
+    stats = StatsCollector()
+    server = IpcServer(RpcMethods(MagicMock(), bus, stats), bus, {}, stats)
+    reader = asyncio.StreamReader(limit=64)
+    reader.feed_data(b"x" * 200)
+    reported = asyncio.Event()
+    writer = MagicMock(drain=AsyncMock(side_effect=reported.set))
+    task = asyncio.create_task(server._read_loop(reader, writer, "client"))
+
+    try:
+        await asyncio.wait_for(reported.wait(), timeout=1)
+        reader.feed_data(b"x" * 200)
+        if continue_with_ping:
+            reader.feed_data(b'\n{"jsonrpc":"2.0","method":"ping","id":9}\n')
+        reader.feed_eof()
+        await asyncio.wait_for(task, timeout=1)
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    replies = [json.loads(call.args[0]) for call in writer.write.call_args_list]
+    assert replies[0]["error"] == {"code": JsonRpcError.PARSE_ERROR, "message": "Request too large"}
+    expected = [{"jsonrpc": "2.0", "result": {"pong": True}, "id": 9}]
+    assert replies[1:] == (expected if continue_with_ping else [])
 
 
 class TestParseRequest:
