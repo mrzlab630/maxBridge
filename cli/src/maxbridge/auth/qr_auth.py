@@ -15,6 +15,7 @@ from typing import Any
 
 from maxbridge.auth.identity import resolve_auth_identity
 from maxbridge.auth.session import Session
+from maxbridge.protocol.errors import MaxApiError
 from maxbridge.protocol.max_client import MaxClient
 
 logger = logging.getLogger("maxbridge.auth.qr")
@@ -107,25 +108,43 @@ async def poll_qr_until_scanned(client: MaxClient,
     return False
 
 
-async def complete_qr_auth(client: MaxClient, qr_session: QrAuthSession,
-                           session: Session,
-                           password_provider: PasswordProvider | None = None) -> dict[str, Any]:
+async def complete_qr_auth(
+    client: MaxClient,
+    qr_session: QrAuthSession,
+    session: Session,
+    password_provider: PasswordProvider | None = None,
+    max_password_attempts: int = 3,
+) -> dict[str, Any]:
     """Complete QR login and persist the new session."""
     login_response = await client.login_by_qr(qr_session.track_id)
     challenge = client.extract_password_challenge(login_response)
     auth_response = login_response
 
-    if challenge:
+    if challenge is not None:
         logger.warning(
             "QR auth requires MAX password challenge: keys=%s",
             list(challenge.keys()),
         )
-        password = await _resolve_password(
-            challenge,
-            password_provider=password_provider,
-        )
         track_id = str(challenge.get("trackId") or qr_session.track_id)
-        auth_response = await client.check_password(track_id, password)
+        attempt_limit = max(1, max_password_attempts)
+        for attempt in range(1, attempt_limit + 1):
+            password = await _resolve_password(challenge, password_provider)
+            try:
+                auth_response = await client.check_password(track_id, password)
+                break
+            except MaxApiError as exc:
+                remaining_attempts = attempt_limit - attempt
+                if exc.error_code != "password2fa.wrong" or remaining_attempts == 0:
+                    raise
+                logger.warning(
+                    "Invalid MAX 2FA password. Retrying (%d attempts remaining).",
+                    remaining_attempts,
+                )
+                if password_provider is None:
+                    print(
+                        f"\n  Неверный пароль MAX. Осталось попыток: {remaining_attempts}.",
+                        flush=True,
+                    )
 
     login_token = client.extract_login_token(auth_response)
     identity = await resolve_auth_identity(
@@ -198,18 +217,26 @@ def _display_qr(url: str) -> None:
         print(f"\n  Open this link on your phone: {url}\n")
 
 
+def _sanitize_password(raw: str) -> str:
+    """Remove paste artifacts without stripping intentional spaces."""
+    password = (
+        raw.replace("\x1b[200~", "")
+        .replace("\x1b[201~", "")
+        .translate(str.maketrans("", "", "\u200b\u200c\u200d\u2060\ufeff"))
+        .strip("\r\n")
+    )
+    if not password.strip():
+        raise RuntimeError("MAX account password was empty")
+    return password
+
+
 async def _resolve_password(
     challenge: dict[str, Any],
     password_provider: PasswordProvider | None,
 ) -> str:
     if password_provider is not None:
-        password = (await password_provider(challenge)).strip()
-    else:
-        password = (await _prompt_password_in_terminal(challenge)).strip()
-
-    if not password:
-        raise RuntimeError("MAX account password was empty")
-    return password
+        return _sanitize_password(await password_provider(challenge))
+    return _sanitize_password(await _prompt_password_in_terminal(challenge))
 
 
 async def _prompt_password_in_terminal(challenge: dict[str, Any]) -> str:

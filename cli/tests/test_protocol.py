@@ -1,4 +1,4 @@
-"""Tests for JSON-RPC 2.0 protocol."""
+"""Tests for JSON-RPC 2.0 and MAX API protocol handling."""
 
 import asyncio
 import json
@@ -17,6 +17,15 @@ from maxbridge.ipc.protocol import (
 )
 from maxbridge.ipc.server import IpcServer
 from maxbridge.ipc.stats import StatsCollector
+from maxbridge.protocol.errors import MaxApiError, raise_for_payload
+
+
+def test_wrong_2fa_password_has_a_friendly_error_message():
+    with pytest.raises(MaxApiError) as caught:
+        raise_for_payload({"error": "password2fa.wrong"})
+
+    assert caught.value.error_code == "password2fa.wrong"
+    assert str(caught.value) == "Invalid 2FA password. Check keyboard layout and try again."
 
 
 @pytest.mark.parametrize("continue_with_ping", [True, False])

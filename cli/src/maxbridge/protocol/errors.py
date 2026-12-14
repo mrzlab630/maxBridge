@@ -29,6 +29,7 @@ _ERROR_MAP: dict[str, str] = {
     "auth.phone.invalid": "Invalid phone number format. Use +7XXXXXXXXXX.",
     "auth.phone.blocked": "This phone number is blocked.",
     "auth.rate_limit": "Too many auth attempts. Wait and try again.",
+    "password2fa.wrong": "Invalid 2FA password. Check keyboard layout and try again.",
 }
 
 
