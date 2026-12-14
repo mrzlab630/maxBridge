@@ -14,7 +14,7 @@ from maxbridge.utils.constants import MAX_UPLOAD_SIZE, Opcode
 
 logger = logging.getLogger("maxbridge.media.uploader")
 
-_DEFAULT_ALLOWED_DIRS: list[Path] = [Path.cwd() / "uploads"]
+_DEFAULT_ALLOWED_DIRS: list[Path] | None = None
 ATTACH_READY_TIMEOUT_SEC = 60
 
 
@@ -167,17 +167,19 @@ async def get_download_url(conn: MaxConnection, chat_id: int,
 
 def _validate_file(file_path: str) -> None:
     """Validate: exists, regular file, no symlink, allowed dir, size limit."""
-    p = Path(file_path)
-    if p.is_symlink():
+    p = Path(file_path).absolute()
+    if any(component.is_symlink() for component in (p, *p.parents)):
         raise ValueError(f"Symlinks not allowed: {file_path}")
     if not p.exists():
         raise FileNotFoundError(f"File not found: {file_path}")
     if not p.is_file():
         raise ValueError(f"Not a regular file: {file_path}")
     resolved = p.resolve()
-    if _DEFAULT_ALLOWED_DIRS:
-        if not any(resolved.is_relative_to(d) for d in _DEFAULT_ALLOWED_DIRS):
-            raise ValueError(f"File outside allowed directories: {file_path}")
+    allowed_dirs = _DEFAULT_ALLOWED_DIRS
+    if allowed_dirs is None:
+        allowed_dirs = [Path.cwd().resolve() / "uploads"]
+    if not any(resolved.is_relative_to(directory.resolve()) for directory in allowed_dirs):
+        raise ValueError(f"File outside allowed directories: {file_path}")
     size = p.stat().st_size
     if size > MAX_UPLOAD_SIZE:
         raise ValueError(f"File too large: {size} bytes (max {MAX_UPLOAD_SIZE})")

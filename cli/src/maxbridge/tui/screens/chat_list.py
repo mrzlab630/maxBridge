@@ -3,6 +3,8 @@
 import asyncio
 import logging
 
+from rich.markup import escape
+from rich.text import Text
 from textual import on, work
 from textual.app import ComposeResult
 from textual.binding import Binding
@@ -24,7 +26,11 @@ logger = logging.getLogger("maxbridge.tui.chat_list")
 
 
 class ChatListScreen(Screen):
-    CSS = CYBERPUNK_CSS
+    CSS = CYBERPUNK_CSS + """
+    #join-row { height: 3; padding: 0 1; }
+    #join-input { width: 1fr; }
+    #join-btn { width: auto; min-width: 20; }
+    """
 
     BINDINGS = [
         Binding("escape", "go_back", "Назад"),
@@ -41,15 +47,10 @@ class ChatListScreen(Screen):
         self._types: dict[int, str] = {}
         self._last_texts: dict[int, str] = {}
         self._client = None
-
-    CSS = CYBERPUNK_CSS + """
-    #join-row { height: 3; padding: 0 1; }
-    #join-input { width: 1fr; }
-    #join-btn { width: auto; min-width: 20; }
-    """
+        self._disconnect_task: asyncio.Task[None] | None = None
 
     def compose(self) -> ComposeResult:
-        yield Label(f"  📋 КАНАЛЫ И ЧАТЫ [{self._aid}]", classes="screen-title")
+        yield Label(Text(f"  📋 КАНАЛЫ И ЧАТЫ [{self._aid}]"), classes="screen-title")
         with Horizontal(id="join-row"):
             yield Input(
                 placeholder="📥 Ссылка: https://max.ru/join/...",
@@ -115,8 +116,9 @@ class ChatListScreen(Screen):
                 payload={"link": f"join/{hash_part}"}, timeout=10)
             payload = resp.get("payload") or {}
             if payload.get("error"):
+                message = redact_secrets(payload.get("localizedMessage") or payload["error"])
                 self.notify(
-                    f"❌ {payload.get('localizedMessage') or payload['error']}",
+                    f"❌ {escape(message)}",
                     severity="error")
                 return
             resp2 = await self._client.invoke_method(
@@ -124,8 +126,9 @@ class ChatListScreen(Screen):
                 payload={"link": f"join/{hash_part}"}, timeout=10)
             p2 = resp2.get("payload") or {}
             if p2.get("error"):
+                message = redact_secrets(p2.get("localizedMessage") or p2["error"])
                 self.notify(
-                    f"❌ {p2.get('localizedMessage') or p2['error']}",
+                    f"❌ {escape(message)}",
                     severity="error")
             else:
                 self.notify("✅ Подписка оформлена!", severity="information")
@@ -135,29 +138,34 @@ class ChatListScreen(Screen):
                 self._load_chats()
         except Exception as e:
             logger.exception("Failed to join a MAX chat for account '%s'", self._aid)
-            self.notify(f"❌ {redact_secrets(e)}", severity="error")
+            self.notify(f"❌ {escape(redact_secrets(e))}", severity="error")
 
     def _disconnect(self) -> None:
         if self._client:
-            asyncio.ensure_future(self._client.disconnect())
+            self._disconnect_task = asyncio.create_task(self._client.disconnect())
             self._client = None
+
+    async def on_unmount(self) -> None:
+        self._disconnect()
+        if self._disconnect_task:
+            await self._disconnect_task
 
     def _render_list(self) -> None:
         ol = self.query_one("#chat-list-view", OptionList)
         highlighted = ol.highlighted
         ol.clear_options()
         for cid in self._chat_ids:
-            ctype = self._types.get(cid, "?")
-            title = self._titles.get(cid, str(cid))
+            ctype = escape(f"{self._types.get(cid, '?'):8}")
+            title = self._titles.get(cid) or str(cid)
             last_text = self._last_texts.get(cid, "")
             new = self._unread.get(cid, 0)
-            badge = f" [bold red]({new})[/bold red]" if new else ""
-            ol.add_option(Option(
-                f"[magenta]{ctype:8}[/magenta] "
-                f"[cyan]{title}[/cyan]{badge}\n"
-                f"         [dim]{last_text}[/dim]",
-                id=str(cid),
-            ))
+            badge = f" [bold red]({escape(str(new))})[/bold red]" if new else ""
+            prompt = Text.from_markup(
+                f"[magenta]{ctype}[/magenta] "
+                f"[cyan]{escape(title)}[/cyan]{badge}\n"
+                f"         [dim]{escape(last_text)}[/dim]",
+            )
+            ol.add_option(Option(prompt, id=str(cid)))
         if highlighted is not None and highlighted < len(self._chat_ids):
             ol.highlighted = highlighted
 
@@ -167,6 +175,9 @@ class ChatListScreen(Screen):
         ol.clear_options()
         ol.add_option(Option("[dim]⏳ Загрузка...[/dim]", id="loading"))
         try:
+            if self._disconnect_task:
+                await asyncio.shield(self._disconnect_task)
+                self._disconnect_task = None
             self._client, login_resp = await connect_and_login(self._session)
             lp = login_resp.get("payload") or {}
             my_id = lp.get("profile", {}).get("contact", {}).get("id")
@@ -230,5 +241,5 @@ class ChatListScreen(Screen):
             logger.exception("Failed to load MAX chats for account '%s'", self._aid)
             ol.clear_options()
             ol.add_option(
-                Option(f"[red]❌ Ошибка: {redact_secrets(e)}[/red]")
+                Option(Text.from_markup(f"[red]❌ Ошибка: {escape(redact_secrets(e))}[/red]"))
             )

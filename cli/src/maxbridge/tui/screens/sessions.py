@@ -3,6 +3,8 @@
 import logging
 from pathlib import Path
 
+from rich.markup import escape
+from rich.text import Text
 from textual import on, work
 from textual.app import ComposeResult
 from textual.binding import Binding
@@ -46,7 +48,7 @@ class SessionDetailScreen(Screen):
         self._on_deleted = on_deleted
 
     def compose(self) -> ComposeResult:
-        yield Label(f"  👤 СЕССИЯ [{self._aid}]", classes="screen-title")
+        yield Label(Text(f"  👤 СЕССИЯ [{self._aid}]"), classes="screen-title")
         yield RichLog(id="detail-profile", wrap=True, markup=True)
         with Vertical(id="detail-actions"):
             yield OptionList(
@@ -88,7 +90,7 @@ class SessionDetailScreen(Screen):
                 ntype = n.get("type", "?")
                 nname = (n.get("name")
                          or f"{n.get('firstName', '')} {n.get('lastName', '')}".strip())
-                names_lines += f"    {ntype}: [bold]{nname}[/bold]\n"
+                names_lines += f"    {escape(str(ntype))}: [bold]{escape(nname)}[/bold]\n"
 
             chats = payload.get("chats", [])
             contacts_list = payload.get("contacts", [])
@@ -96,29 +98,29 @@ class SessionDetailScreen(Screen):
             log.clear()
             log.write(
                 f"[bold cyan]  👤 ПРОФИЛЬ[/bold cyan]\n"
-                f"  Имя       [bold]{name or '?'}[/bold]\n"
-                f"  Телефон   [green]{format_phone(phone)}[/green]\n"
-                f"  ID        [magenta]{uid}[/magenta]\n"
-                f"  Страна    {country or '-'}\n"
-                f"  Опции     {', '.join(options) if options else '-'}\n\n"
+                f"  Имя       [bold]{escape(name or '?')}[/bold]\n"
+                f"  Телефон   [green]{escape(format_phone(phone))}[/green]\n"
+                f"  ID        [magenta]{escape(str(uid))}[/magenta]\n"
+                f"  Страна    {escape(str(country or '-'))}\n"
+                f"  Опции     {escape(', '.join(map(str, options)) if options else '-')}\n\n"
                 f"[bold cyan]  📝 ИМЕНА[/bold cyan]\n"
                 f"{names_lines}\n"
                 f"[bold cyan]  🔑 СЕССИЯ[/bold cyan]\n"
-                f"  Аккаунт   [cyan]{self._aid}[/cyan]\n"
-                f"  Устройство [dim]{mask_device_id(self._session.device_id)}[/dim]\n"
-                f"  Файл      [dim]{self._session.path}[/dim]\n\n"
+                f"  Аккаунт   [cyan]{escape(self._aid)}[/cyan]\n"
+                f"  Устройство [dim]{escape(mask_device_id(self._session.device_id))}[/dim]\n"
+                f"  Файл      [dim]{escape(str(self._session.path))}[/dim]\n\n"
                 f"[bold cyan]  📊 СТАТИСТИКА[/bold cyan]\n"
                 f"  Чатов     {len(chats)}\n"
                 f"  Контактов {len(contacts_list)}\n"
-                f"  Фото ID   {photo_id or '-'}\n"
-                f"  Обновлён  {format_ts(update_time)}"
+                f"  Фото ID   {escape(str(photo_id or '-'))}\n"
+                f"  Обновлён  {escape(format_ts(update_time))}"
             )
         except Exception as e:
             logger.exception("Failed to load profile for account '%s'", self._aid)
             log.clear()
             log.write(
                 "[red]  ❌ Ошибка загрузки профиля: "
-                f"{redact_secrets(e)}[/red]"
+                f"{escape(redact_secrets(e))}[/red]"
             )
         finally:
             if client:
@@ -137,7 +139,7 @@ class SessionDetailScreen(Screen):
     def _set_default(self) -> None:
         if self._on_activate:
             self._on_activate(self._aid, self._session)
-        self.notify(f"⭐ '{self._aid}' — основная сессия", severity="information")
+        self.notify(f"⭐ '{escape(self._aid)}' — основная сессия", severity="information")
         self.app.pop_screen()
 
     def _confirm_delete(self) -> None:
@@ -164,11 +166,11 @@ class ConfirmDeleteScreen(ModalScreen[bool]):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="confirm-box"):
-            yield Label(
-                f"[bold red]  ⚠️ Удалить сессию '{self._aid}'?[/bold red]\n\n"
-                f"  [dim]Зашифрованный токен будет удалён.\n"
-                f"  Потребуется повторная QR-авторизация.[/dim]",
-            )
+            yield Label(Text.from_markup(
+                f"[bold red]  ⚠️ Удалить сессию '{escape(self._aid)}'?[/bold red]\n\n"
+                "  [dim]Зашифрованный токен будет удалён.\n"
+                "  Потребуется повторная QR-авторизация.[/dim]",
+            ))
             yield OptionList(
                 Option("[red]🗑️ Да, удалить[/red]", id="yes"),
                 Option("[green]✋ Нет, отмена[/green]", id="no"),
@@ -230,27 +232,31 @@ class SessionScreen(Screen):
             p = Path(sess_path)
             exists = p.exists() and p.stat().st_size > 0
             self._aids.append(aid)
+            label_aid = escape(aid)
 
             if exists:
                 is_active = (aid == self._active_aid)
                 star = " ⭐" if is_active else ""
                 cached = self._sessions_cache.get(aid)
                 if cached:
-                    ol.add_option(Option(
-                        f"[green]●[/green] [bold cyan]{aid}[/bold cyan]"
+                    prompt = Text.from_markup(
+                        f"[green]●[/green] [bold cyan]{label_aid}[/bold cyan]"
                         f"{star}\n"
-                        f"   [bold]{cached.get('name', '?')}[/bold]  "
-                        f"[green]{format_phone(cached.get('phone', ''))}[/green]  "
-                        f"[dim]id:{cached.get('id', '')}[/dim]",
-                        id=aid))
+                        f"   [bold]{escape(cached.get('name') or '?')}[/bold]  "
+                        f"[green]{escape(format_phone(cached.get('phone', '')))}[/green]  "
+                        f"[dim]id:{escape(str(cached.get('id', '')))}[/dim]",
+                    )
+                    ol.add_option(Option(prompt, id=aid))
                 else:
-                    ol.add_option(Option(
-                        f"[green]●[/green] [bold cyan]{aid}[/bold cyan]"
-                        f"{star}  [dim](загрузка...)[/dim]", id=aid))
+                    prompt = Text.from_markup(
+                        f"[green]●[/green] [bold cyan]{label_aid}[/bold cyan]"
+                        f"{star}  [dim](загрузка...)[/dim]",
+                    )
+                    ol.add_option(Option(prompt, id=aid))
                     self._load_profile(aid, cfg)
             else:
-                ol.add_option(Option(
-                    f"[dim]○ {aid}  — нет сессии[/dim]", id=aid))
+                prompt = Text.from_markup(f"[dim]○ {label_aid}  — нет сессии[/dim]")
+                ol.add_option(Option(prompt, id=aid))
 
         # Кнопка авторизации внизу списка
         ol.add_option(Option(

@@ -53,7 +53,8 @@ class TestUploadCompleteHandler:
         assert stats_snapshot["attachments"]["total_unresolved"] == 0
 
     @pytest.mark.asyncio
-    async def test_refetches_history_when_only_ids_are_available(self):
+    @pytest.mark.parametrize("chat_id", [123, "-68123456789"])
+    async def test_refetches_history_when_only_ids_are_available(self, chat_id):
         event_bus = MagicMock()
         event_bus.subscriber_count = 1
         event_bus.publish = AsyncMock()
@@ -83,15 +84,16 @@ class TestUploadCompleteHandler:
         await handler(
             AsyncMock(),
             _make_packet({
-                "chatId": 123,
+                "chatId": chat_id,
                 "messageId": "m2",
                 "attach": {"_type": "PHOTO"},
             }),
         )
 
-        connection.get_chat_history.assert_awaited_once_with(123, count=30)
+        connection.get_chat_history.assert_awaited_once_with(int(chat_id), count=30)
         event_bus.publish.assert_awaited_once()
         published = event_bus.publish.await_args.args[0]
+        assert published.chat_id == int(chat_id)
         assert published.message_id == "m2"
         assert published.text == "photo"
         assert stats.get_stats()["attachments"]["total_reconciled"] == 1

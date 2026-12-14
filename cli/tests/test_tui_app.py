@@ -1,5 +1,6 @@
 """Regression tests for TUI daemon logging."""
 
+import asyncio
 import importlib.util
 import os
 import pathlib
@@ -8,7 +9,10 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from rich.text import Text
 
+from maxbridge.telegram.config import TelegramConfig, load_telegram_config, save_telegram_config
+from maxbridge.tui.screens import chat_list as chat_list_screen
 from maxbridge.tui.screens import chat_view as chat_view_screen
 from maxbridge.tui.screens import qr as qr_screen
 from maxbridge.tui.screens import telegram as telegram_screen
@@ -210,6 +214,70 @@ def test_daemon_status_updates_menu_option_by_id(monkeypatch):
     assert replacements == [("daemon-toggle", "🟢 Запустить демон")]
 
 
+def test_tui_status_counts_account_named_session_files(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "work.session").write_text("session")
+    (data / "empty.session").touch()
+    fake = SimpleNamespace(
+        _daemon_pid=lambda: None,
+        _accounts_cfg={"work": {}, "empty": {}, "missing": {}},
+        _pulse_tick=0,
+        _active_aid="work",
+        query_one=MagicMock(),
+        sub_title="",
+    )
+    tui_app.MaxBridgeTUI._update_status(fake)
+    assert fake.sub_title.endswith("│  work  │  1 сессий")
+
+
+def test_tui_uses_pm2_pid_only_when_configured_daemon_is_not_running(tmp_path, monkeypatch):
+    monkeypatch.setattr(tui_app, "_runtime_root", lambda: tmp_path)
+    configured = tmp_path / "configured.pid"
+    configured.write_text("123")
+    pm2_pid = tmp_path / "data/maxbridge.pid"
+    pm2_pid.parent.mkdir()
+    pm2_pid.write_text("456")
+    fake = SimpleNamespace(_pid_file=configured)
+    kill = MagicMock()
+    monkeypatch.setattr(tui_app.os, "kill", kill)
+    assert tui_app.MaxBridgeTUI._daemon_pid(fake) == 123
+    kill.assert_called_once_with(123, 0)
+    kill.side_effect = [ProcessLookupError, None]
+    assert tui_app.MaxBridgeTUI._daemon_pid(fake) == 456
+
+
+@pytest.mark.parametrize(("allowed", "new_id", "expected"), [
+    (None, "-200", ["-200"]),
+    ([], "-200", ["-200"]),
+    (["-100"], "-200", ["-200"]),
+    (["-100", "-300"], "-200", ["-100", "-300", "-200"]),
+    (["-100", "-200"], "-200", ["-100", "-200"]),
+    (["-300"], "-200", ["-300", "-200"]),
+    (["-100"], "", []),
+])
+def test_telegram_save_syncs_allowed_chat_ids(tmp_path, monkeypatch, allowed, new_id, expected):
+    path = tmp_path / "telegram.json"
+    config = TelegramConfig(chat_id="-100", allowed_chat_ids=allowed)
+    screen = SimpleNamespace(
+        _config=config,
+        query_one=MagicMock(
+            side_effect=[SimpleNamespace(value="token"), SimpleNamespace(value=new_id)]
+        ),
+        _log=MagicMock(),
+        notify=MagicMock(),
+    )
+    monkeypatch.setattr(
+        telegram_screen, "save_telegram_config", lambda saved: save_telegram_config(saved, path),
+    )
+
+    assert telegram_screen.TelegramScreen._save(screen)
+    assert load_telegram_config(path) == screen._config
+    assert screen._config.chat_id == new_id
+    assert screen._config.allowed_chat_ids == expected
+
+
 def test_telegram_test_copy_states_direct_bot_api_scope_only():
     assert telegram_screen._DIRECT_TEST_LABEL == "🧪 Тест Bot API"
     assert "Только прямая проверка Bot API" in telegram_screen._DIRECT_TEST_SCOPE
@@ -374,7 +442,7 @@ def test_tui_entry_logs_top_level_failures_after_sink_setup(
 
 
 def test_telegram_save_failure_is_logged_once_and_shown_without_secret(monkeypatch):
-    config = SimpleNamespace(bot_token="", chat_id="", enabled=True)
+    config = TelegramConfig(chat_id="-100", allowed_chat_ids=["-100"], enabled=True)
     logs = []
     notifications = []
     screen = SimpleNamespace(
@@ -399,6 +467,9 @@ def test_telegram_save_failure_is_logged_once_and_shown_without_secret(monkeypat
     saved = telegram_screen.TelegramScreen._save(screen)
 
     assert saved is False
+    assert screen._config is config
+    assert config.chat_id == "-100"
+    assert config.allowed_chat_ids == ["-100"]
     log_exception.assert_called_once_with("Failed to save Telegram settings")
     assert logs == ["[red]❌ Не удалось сохранить настройки (OSError)[/red]"]
     assert notifications == [
@@ -533,3 +604,60 @@ async def test_max_send_payload_error_is_logged_once_and_shown_safely(monkeypatc
         "clientSecret=[REDACTED]",
     )
     assert errors == ["clientSecret=[REDACTED]"]
+
+
+def test_chat_messages_and_errors_display_literal_markup(monkeypatch):
+    log = MagicMock()
+    screen = chat_view_screen.ChatViewScreen(MagicMock(), -42, "work")
+    monkeypatch.setattr(screen, "query_one", lambda *_args: log)
+    screen._names[7] = "[bold]Ada[/bold]"
+    screen._write_msg({"sender": 7, "text": "[/magenta][green]Hello"})
+    screen._write_error("password=secret [red]Failed")
+    screen._write_msg_system("left [bold]Chat")
+
+    rows = [Text.from_markup(call.args[0]).plain for call in log.write.call_args_list]
+    assert rows == [
+        "[bold]Ada[/bold] » [/magenta][green]Hello",
+        "  ✖ password=[REDACTED] [red]Failed",
+        "  ℹ️ left [bold]Chat",
+    ]
+
+
+def test_chat_list_renders_title_and_preview_literally(monkeypatch):
+    options = MagicMock(highlighted=None)
+    screen = chat_list_screen.ChatListScreen(MagicMock(), "work")
+    monkeypatch.setattr(screen, "query_one", lambda *_args: options)
+    screen._chat_ids = [-42]
+    screen._types[-42] = "CHANNEL"
+    screen._titles[-42] = "[/cyan] News"
+    screen._last_texts[-42] = "[@click=quit] Preview"
+
+    screen._render_list()
+
+    option = options.add_option.call_args.args[0]
+    assert option.id == "-42"
+    assert "[/cyan] News" in option.prompt.plain
+    assert "[@click=quit] Preview" in option.prompt.plain
+
+
+async def test_chat_unmount_cancels_pending_sends_and_awaits_disconnect():
+    screen = chat_view_screen.ChatViewScreen(MagicMock(), -42, "work")
+    send_started = asyncio.Event()
+    send_wait = asyncio.Event()
+
+    async def send(**_kwargs):
+        send_started.set()
+        await send_wait.wait()
+
+    client = SimpleNamespace(invoke_method=AsyncMock(side_effect=send), disconnect=AsyncMock())
+    screen._client = client
+    screen._can_write = True
+    screen._on_send(SimpleNamespace(value="text", input=SimpleNamespace(value="text")))
+    task, = screen._send_tasks
+    await asyncio.wait_for(send_started.wait(), timeout=1)
+
+    await screen.on_unmount()
+
+    assert task.cancelled()
+    assert not screen._send_tasks
+    client.disconnect.assert_awaited_once()

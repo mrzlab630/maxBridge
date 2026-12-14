@@ -4,6 +4,8 @@ import asyncio
 import logging
 import time as _time
 
+from rich.markup import escape
+from rich.text import Text
 from textual import on, work
 from textual.app import ComposeResult
 from textual.binding import Binding
@@ -41,9 +43,9 @@ class ConfirmLeaveScreen(ModalScreen[bool]):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="leave-box"):
-            yield Label(
-                f"[bold red]⚠️ Отписаться от '{self._chat_name}'?[/bold red]\n\n"
-                f"  [dim]Вы перестанете получать сообщения.[/dim]")
+            yield Label(Text.from_markup(
+                f"[bold red]⚠️ Отписаться от '{escape(self._chat_name)}'?[/bold red]\n\n"
+                "  [dim]Вы перестанете получать сообщения.[/dim]"))
             yield OptionList(
                 Option("[red]🚪 Да, отписаться[/red]", id="yes"),
                 Option("[green]✋ Нет, остаться[/green]", id="no"),
@@ -77,6 +79,7 @@ class ChatViewScreen(Screen):
         self._my_id: int = 0
         self._chat_name: str = ""
         self._can_write: bool = False
+        self._send_tasks: set[asyncio.Task[None]] = set()
 
     def compose(self) -> ComposeResult:
         yield Label(f"  💬 ЧАТ {self._chat_id}", id="chat-header-label")
@@ -95,7 +98,6 @@ class ChatViewScreen(Screen):
         self._load()
 
     def action_go_back(self) -> None:
-        self._cleanup()
         self.app.pop_screen()
 
     @on(OptionList.OptionSelected, "#chat-actions")
@@ -163,13 +165,12 @@ class ChatViewScreen(Screen):
         ol.add_option(Option(
             "[red]🚪 Отписаться от канала[/red]", id="leave"))
 
-
     async def on_unmount(self) -> None:
-        self._cleanup()
-
-    def _cleanup(self) -> None:
-        if self._client:
-            asyncio.ensure_future(self._safe_disconnect())
+        if self._send_tasks:
+            for task in self._send_tasks:
+                task.cancel()
+            await asyncio.gather(*self._send_tasks, return_exceptions=True)
+        await self._safe_disconnect()
 
     async def _safe_disconnect(self) -> None:
         client = self._client
@@ -192,7 +193,9 @@ class ChatViewScreen(Screen):
             self._write_error("⏳ Подключение, подождите...")
             return
         # Запускаем в том же asyncio loop где живёт WebSocket
-        asyncio.ensure_future(self._do_send_async(text))
+        task = asyncio.create_task(self._do_send_async(text))
+        self._send_tasks.add(task)
+        task.add_done_callback(self._send_tasks.discard)
 
     async def _do_send_async(self, text: str) -> None:
         payload = {"chatId": self._chat_id, "message": {"text": text}}
@@ -255,8 +258,8 @@ class ChatViewScreen(Screen):
         try:
             log = self.query_one("#chat-log", RichLog)
             sid = msg.get("sender")
-            name = self._names.get(sid, str(sid))
-            text = msg.get("text", "")
+            name = escape(self._names.get(sid, str(sid)))
+            text = escape(str(msg.get("text") or ""))
             att = msg.get("attaches", [])
             att_s = f" [dim]📎({len(att)})[/dim]" if att else ""
             is_me = sid == self._my_id
@@ -270,7 +273,7 @@ class ChatViewScreen(Screen):
     def _write_error(self, text: str) -> None:
         try:
             log = self.query_one("#chat-log", RichLog)
-            log.write(f"[bold red]  ✖ {redact_secrets(text)}[/bold red]")
+            log.write(f"[bold red]  ✖ {escape(redact_secrets(text))}[/bold red]")
             log.scroll_end(animate=False)
         except Exception:
             pass
@@ -278,7 +281,7 @@ class ChatViewScreen(Screen):
     def _write_msg_system(self, text: str) -> None:
         try:
             log = self.query_one("#chat-log", RichLog)
-            log.write(f"[bold yellow]  ℹ️ {text}[/bold yellow]")
+            log.write(f"[bold yellow]  ℹ️ {escape(text)}[/bold yellow]")
             log.scroll_end(animate=False)
         except Exception:
             pass
@@ -312,8 +315,8 @@ class ChatViewScreen(Screen):
             if is_channel:
                 ol = self.query_one("#chat-actions", OptionList)
                 ol.clear_options()
-            header.update(
-                f"  💬 {name} ({ctype}) [id:{self._chat_id}]  │  ESC=назад")
+            header.update(Text(
+                f"  💬 {name} ({ctype}) [id:{self._chat_id}]  │  ESC=назад"))
 
             # История
             now_ms = int(_time.time() * 1000)
@@ -345,6 +348,6 @@ class ChatViewScreen(Screen):
             )
             log.write(
                 "[bold red]  ❌ Ошибка подключения: "
-                f"{redact_secrets(e)}[/bold red]"
+                f"{escape(redact_secrets(e))}[/bold red]"
             )
             log.write("[dim]  Нажмите ESC и откройте чат заново[/dim]")

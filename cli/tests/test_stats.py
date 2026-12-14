@@ -90,8 +90,8 @@ class TestStatsCollector:
             level=logging.ERROR,
             pathname=__file__,
             lineno=1,
-            msg="reconnect failed",
-            args=(),
+            msg="reconnect failed: token=%s",
+            args=("log-secret",),
             exc_info=None,
         )
 
@@ -99,7 +99,21 @@ class TestStatsCollector:
 
         errors = s.get_errors()
         assert errors[0]["kind"] == "log"
-        assert errors[0]["error"] == "maxbridge.client.connection: reconnect failed"
+        assert errors[0]["error"] == (
+            "maxbridge.client.connection: reconnect failed: token=[REDACTED]"
+        )
+
+    def test_error_buffer_redacts_secrets_from_every_source(self):
+        stats = StatsCollector()
+        stats.record_rpc_error("send", "x", "token=rpc-secret")
+        stats.record_log_error("maxbridge.main", "password='log-secret'")
+        stats.record_attachment_unresolved("default", "Authorization: Bearer attachment-secret")
+
+        assert [(error["kind"], error["error"]) for error in stats.get_errors()] == [
+            ("attachment", "Authorization: [REDACTED]"),
+            ("log", "password='[REDACTED]'"),
+            ("rpc", "token=[REDACTED]"),
+        ]
 
     def test_attachment_counters_and_unresolved_buffer(self):
         s = StatsCollector()

@@ -46,6 +46,45 @@ def get_mcp_schema() -> dict[str, Any]:
 
 
 def _build_methods_schema() -> list[dict[str, Any]]:
+    account_status = {
+        "type": "object",
+        "description": (
+            "Map of account IDs to status (connected, phone, has_session, canonical, "
+            "duplicate_of, reason)."
+        ),
+        "additionalProperties": {
+            "type": "object",
+            "properties": {
+                "connected": {"type": "boolean"},
+                "phone": {"type": "string"},
+                "has_session": {"type": "boolean"},
+                "canonical": {"type": "boolean"},
+                "duplicate_of": {"type": "string", "nullable": True},
+                "reason": {"type": "string"},
+            },
+        },
+    }
+    upload_methods = [
+        {
+            "name": f"send_{media_type}",
+            "description": f"Upload and send a {media_type} from the daemon's uploads directory.",
+            "params": [
+                {"name": "account_id", "type": "string", "required": False},
+                {"name": "chat_id", "type": "integer", "required": True},
+                {"name": "file_path", "type": "string", "required": True},
+                {"name": "caption", "type": "string", "required": False, "default": ""},
+            ],
+            "returns": {
+                "type": "object",
+                "properties": {
+                    "sent": {"type": "boolean"},
+                    "type": {"type": "string", "enum": [media_type]},
+                    "result": {"type": "string"},
+                },
+            },
+        }
+        for media_type in ("photo", "file")
+    ]
     return [
         {
             "name": "ping",
@@ -77,35 +116,33 @@ def _build_methods_schema() -> list[dict[str, Any]]:
         },
         {
             "name": "status",
-            "description": "Returns status of all accounts and subscriber count.",
+            "description": (
+                "Returns subscriber count and all account statuses, including "
+                "canonical, duplicate_of, and reason."
+            ),
             "params": [],
             "returns": {
                 "type": "object",
                 "properties": {
-                    "accounts": {
-                        "type": "object",
-                        "description": "Map of account_id -> {connected, phone, has_session}",
-                    },
+                    "accounts": account_status,
                     "subscribers": {"type": "integer"},
                 },
             },
         },
         {
             "name": "accounts",
-            "description": "Returns detailed status of all registered MAX accounts.",
+            "description": (
+                "Returns status of all registered MAX accounts, including "
+                "canonical, duplicate_of, and reason."
+            ),
             "params": [],
-            "returns": {
-                "type": "object",
-                "description": (
-                    "Map of account_id -> {connected: bool, phone: str, has_session: bool}"
-                ),
-            },
+            "returns": account_status,
         },
         {
             "name": "stats",
             "description": (
                 "Returns runtime statistics: message counts (received/delivered/dropped), "
-                "RPC call counts, error counts, connection reconnects, and uptime."
+                "RPC calls, attachment reconciliation, errors, IPC connections, and uptime."
             ),
             "params": [],
             "returns": {
@@ -133,10 +170,28 @@ def _build_methods_schema() -> list[dict[str, Any]]:
                             "total_errors": {"type": "integer"},
                         },
                     },
+                    "attachments": {
+                        "type": "object",
+                        "properties": {
+                            "notifications": {"type": "object"},
+                            "reconciled": {"type": "object"},
+                            "unresolved": {"type": "object"},
+                            "total_notifications": {"type": "integer"},
+                            "total_reconciled": {"type": "integer"},
+                            "total_unresolved": {"type": "integer"},
+                        },
+                    },
+                    "errors": {
+                        "type": "object",
+                        "properties": {
+                            "rpc_total": {"type": "integer"},
+                            "log_total": {"type": "integer"},
+                            "buffered": {"type": "integer"},
+                        },
+                    },
                     "connections": {
                         "type": "object",
                         "properties": {
-                            "reconnects": {"type": "object"},
                             "ipc_total": {"type": "integer"},
                             "ipc_rejected": {"type": "integer"},
                         },
@@ -157,14 +212,20 @@ def _build_methods_schema() -> list[dict[str, Any]]:
                 },
             ],
             "returns": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "timestamp": {"type": "number"},
-                        "account_id": {"type": "string"},
-                        "method": {"type": "string"},
-                        "error": {"type": "string"},
+                "type": "object",
+                "properties": {
+                    "errors": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "timestamp": {"type": "number"},
+                                "kind": {"type": "string", "enum": ["rpc", "log", "attachment"]},
+                                "account_id": {"type": "string"},
+                                "method": {"type": "string"},
+                                "error": {"type": "string"},
+                            },
+                        },
                     },
                 },
             },
@@ -201,8 +262,37 @@ def _build_methods_schema() -> list[dict[str, Any]]:
                     "sent": {"type": "boolean"},
                     "account_id": {"type": "string"},
                     "result": {"type": "string"},
+                    "payload": {"type": "object", "description": "Structured MAX response"},
                 },
             },
+        },
+        *upload_methods,
+        {
+            "name": "get_download_url",
+            "description": "Resolve a direct download URL for a file or video attachment.",
+            "params": [
+                {"name": "account_id", "type": "string", "required": False},
+                {"name": "chat_id", "type": "integer", "required": True},
+                {"name": "message_id", "type": "string", "required": True},
+                {
+                    "name": "file_id", "type": "integer", "required": True,
+                    "description": "File ID for files or video ID for videos",
+                },
+                {
+                    "name": "media_type", "type": "string", "required": False,
+                    "enum": ["file", "video"], "default": "file",
+                },
+            ],
+            "returns": {"type": "object", "properties": {"url": {"type": "string"}}},
+        },
+        {
+            "name": "auth",
+            "description": (
+                "Authenticate this IPC connection before calling other methods "
+                "when the server is configured with a shared secret."
+            ),
+            "params": [{"name": "secret", "type": "string", "required": True}],
+            "returns": {"type": "object", "properties": {"authenticated": {"type": "boolean"}}},
         },
         {
             "name": "get_history",
@@ -283,10 +373,37 @@ def _build_methods_schema() -> list[dict[str, Any]]:
             "description": (
                 "Subscribe to real-time message push notifications. After calling this, "
                 "the server will push JSON-RPC notifications with method='message' for "
-                "every incoming/edited/deleted message across all connected accounts."
+                "every incoming/edited/deleted message matching the optional filters."
             ),
-            "params": [],
-            "returns": {"type": "object", "properties": {"subscribed": {"type": "boolean"}}},
+            "params": [
+                {
+                    "name": "account_ids", "type": "array", "required": False,
+                    "items": {"type": "string"},
+                    "description": "Restrict to these accounts. Omit or leave empty for all.",
+                },
+                {
+                    "name": "chat_ids", "type": "array", "required": False,
+                    "items": {"type": "integer"},
+                    "description": "Restrict to these chats. Omit or leave empty for all.",
+                },
+            ],
+            "returns": {
+                "type": "object",
+                "properties": {
+                    "subscribed": {"type": "boolean"},
+                    "filter": {
+                        "type": "object",
+                        "properties": {
+                            "account_ids": {
+                                "type": "array", "items": {"type": "string"}, "nullable": True,
+                            },
+                            "chat_ids": {
+                                "type": "array", "items": {"type": "integer"}, "nullable": True,
+                            },
+                        },
+                    },
+                },
+            },
         },
         {
             "name": "unsubscribe",
@@ -296,7 +413,7 @@ def _build_methods_schema() -> list[dict[str, Any]]:
         },
         {
             "name": "list_methods",
-            "description": "List all available RPC method names.",
+            "description": "List RPC method names, excluding the connection-level auth handshake.",
             "params": [],
             "returns": {
                 "type": "object",
@@ -385,6 +502,8 @@ def _build_errors_schema() -> list[dict[str, Any]]:
             "code": -32603, "name": "INTERNAL_ERROR",
             "description": "Server-side error or unauthorized",
         },
+        {"code": -32000, "name": "RATE_LIMITED", "description": "Rate limit exceeded"},
+        {"code": -32001, "name": "AUTH_ERROR", "description": "Authentication required or failed"},
     ]
 
 
@@ -400,7 +519,10 @@ def _build_examples() -> list[dict[str, Any]]:
                 {
                     "description": "Subscribe to push notifications",
                     "request": '{"jsonrpc":"2.0","method":"subscribe","id":1}',
-                    "response": '{"jsonrpc":"2.0","result":{"subscribed":true},"id":1}',
+                    "response": (
+                        '{"jsonrpc":"2.0","result":{"subscribed":true,'
+                        '"filter":{"account_ids":null,"chat_ids":null}},"id":1}'
+                    ),
                 },
                 {
                     "description": "Incoming message notification (server push)",
@@ -421,7 +543,7 @@ def _build_examples() -> list[dict[str, Any]]:
             ),
             "response": (
                 '{"jsonrpc":"2.0","result":{"sent":true,"account_id":"work",'
-                '"result":"..."},"id":2}'
+                '"result":"...","payload":{}},"id":2}'
             ),
         },
         {
@@ -437,18 +559,23 @@ def _build_examples() -> list[dict[str, Any]]:
             "title": "Get runtime statistics",
             "request": '{"jsonrpc":"2.0","method":"stats","id":4}',
             "response": (
-                '{"jsonrpc":"2.0","result":{"uptime_seconds":3600.0,'
-                '"messages":{"total_received":150,"total_delivered":148,"total_dropped":2},'
-                '"rpc":{"total_calls":42,"total_errors":1}},"id":4}'
+                '{"jsonrpc":"2.0","result":{"uptime_seconds":3600.0,"started_at":1711234567.89,'
+                '"messages":{"received":{"work":150},"delivered":{"work":148},"dropped":{"work":2},'
+                '"total_received":150,"total_delivered":148,"total_dropped":2},'
+                '"rpc":{"calls":{"ping":42},"errors":{},"total_calls":42,"total_errors":0},'
+                '"attachments":{"notifications":{},"reconciled":{},"unresolved":{},'
+                '"total_notifications":0,"total_reconciled":0,"total_unresolved":0},'
+                '"errors":{"rpc_total":0,"log_total":0,"buffered":0},'
+                '"connections":{"ipc_total":3,"ipc_rejected":0}},"id":4}'
             ),
         },
         {
             "title": "Get recent errors",
             "request": '{"jsonrpc":"2.0","method":"errors","params":{"limit":5},"id":5}',
             "response": (
-                '{"jsonrpc":"2.0","result":[{"timestamp":1711234567.89,'
+                '{"jsonrpc":"2.0","result":{"errors":[{"timestamp":1711234567.89,"kind":"rpc",'
                 '"account_id":"default","method":"send_message",'
-                '"error":"chat_id and text are required"}],"id":5}'
+                '"error":"chat_id and text are required"}]},"id":5}'
             ),
         },
     ]

@@ -23,7 +23,9 @@ from maxbridge.ipc.protocol import (
 )
 from maxbridge.ipc.rate_limiter import RateLimiter
 from maxbridge.ipc.stats import StatsCollector
+from maxbridge.protocol.errors import MaxApiError
 from maxbridge.utils.constants import MAX_LINE_LENGTH
+from maxbridge.utils.logger import redact_secrets
 from maxbridge.utils.types import UnifiedMessage
 
 logger = logging.getLogger("maxbridge.ipc.server")
@@ -72,13 +74,18 @@ class IpcServer:
     async def _start_unix(self) -> None:
         path = self._config.get("unix_socket", self._default_socket_path())
         self._cleanup_socket(path)
-        old_umask = os.umask(0o177)
+        server = await asyncio.start_unix_server(
+            self._handle_client, path=path, limit=MAX_LINE_LENGTH, start_serving=False,
+        )
         try:
-            self._server = await asyncio.start_unix_server(
-                self._handle_client, path=path, limit=MAX_LINE_LENGTH,
-            )
-        finally:
-            os.umask(old_umask)
+            os.chmod(path, 0o600)
+            await server.start_serving()
+        except BaseException:
+            server.close()
+            await server.wait_closed()
+            self._cleanup_socket(path)
+            raise
+        self._server = server
         logger.info("IPC server listening on unix:%s", path)
 
     async def _start_tcp(self) -> None:
@@ -164,19 +171,25 @@ class IpcServer:
         while True:
             try:
                 line = await asyncio.wait_for(
-                    reader.readline(), timeout=_IDLE_TIMEOUT,
+                    reader.readuntil(_LINE_SEP), timeout=_IDLE_TIMEOUT,
                 )
             except asyncio.TimeoutError:
                 logger.info("Client %s idle timeout", client_id)
                 break
-            except asyncio.LimitOverrunError:
+            except asyncio.LimitOverrunError as exc:
+                await self._send_line(
+                    writer, make_error(JsonRpcError.PARSE_ERROR, "Request too large"),
+                )
                 try:
-                    await reader.readuntil(b"\n")
-                except Exception:
-                    pass
-                await self._send_line(writer,
-                                      make_error(JsonRpcError.PARSE_ERROR, "Request too large"))
+                    await asyncio.wait_for(
+                        self._discard_oversized_line(reader, exc.consumed),
+                        timeout=_IDLE_TIMEOUT,
+                    )
+                except (asyncio.IncompleteReadError, asyncio.TimeoutError):
+                    break
                 continue
+            except asyncio.IncompleteReadError as exc:
+                line = exc.partial
 
             if not line:
                 break
@@ -211,19 +224,21 @@ class IpcServer:
                         _RATE_LIMITED_CODE, "Rate limit exceeded", req_id))
                     continue
 
-            # Subscribe before response to avoid race
-            if method == "subscribe":
-                filt = self._bus.make_filter(
-                    account_ids=params.get("account_ids"),
-                    chat_ids=params.get("chat_ids"),
-                )
-                self._bus.subscribe(client_id, self._make_push_callback(writer), filt)
-            elif method == "unsubscribe":
-                self._bus.unsubscribe(client_id)
+            response = await self._execute_parsed(method, params, req_id, writer, client_id)
+            await self._send_line(writer, response)
 
-            response = await self._execute_parsed(method, error_msg, params, req_id)
-            if response:
-                await self._send_line(writer, response)
+    @staticmethod
+    async def _discard_oversized_line(reader: asyncio.StreamReader, consumed: int) -> None:
+        while True:
+            # Only discard bytes before the newline; leave the next request buffered.
+            while consumed:
+                chunk = await reader.readexactly(min(consumed, MAX_LINE_LENGTH))
+                consumed -= len(chunk)
+            try:
+                await reader.readuntil(_LINE_SEP)
+                return
+            except asyncio.LimitOverrunError as exc:
+                consumed = exc.consumed
 
     async def _handle_auth(self, writer: asyncio.StreamWriter, client_id: str,
                            params: dict[str, Any], req_id: Any) -> None:
@@ -238,10 +253,8 @@ class IpcServer:
         await self._send_line(writer, make_response({"authenticated": True}, req_id))
         logger.info("Client %s authenticated", client_id)
 
-    async def _execute_parsed(self, method: str | None, error_msg: str | None,
-                              params: dict[str, Any], req_id: Any) -> str:
-        if error_msg:
-            return make_error(JsonRpcError.PARSE_ERROR, error_msg, req_id)
+    async def _execute_parsed(self, method: str, params: dict[str, Any], req_id: Any,
+                              writer: asyncio.StreamWriter, client_id: str) -> str:
         handler = self._methods.get(method)
         if handler is None:
             return make_error(JsonRpcError.METHOD_NOT_FOUND,
@@ -250,10 +263,20 @@ class IpcServer:
         try:
             valid_params = self._methods.filter_params(method, params)
             result = await handler(**valid_params)
+            # Apply validated subscriptions before replying to avoid a race with pushes.
+            if method == "subscribe":
+                filt = self._bus.make_filter(**result["filter"])
+                self._bus.subscribe(client_id, self._make_push_callback(writer), filt)
+            elif method == "unsubscribe":
+                self._bus.unsubscribe(client_id)
             return make_response(result, req_id)
         except (ValueError, TypeError) as e:
             self._stats.record_rpc_error(method, "", str(e))
             return make_error(JsonRpcError.INVALID_PARAMS, str(e), req_id)
+        except MaxApiError as e:
+            message = redact_secrets(e)
+            self._stats.record_rpc_error(method, "", message)
+            return make_error(JsonRpcError.INTERNAL_ERROR, message, req_id)
         except Exception:
             logger.exception("Method %s raised an error", method)
             self._stats.record_rpc_error(method, "", "Internal server error")

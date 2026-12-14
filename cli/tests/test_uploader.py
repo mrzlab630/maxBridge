@@ -1,6 +1,7 @@
 """MAX media slots, multipart uploads, attachment notifications and downloads."""
 
 import asyncio
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import aiohttp
@@ -15,6 +16,39 @@ from maxbridge.media.uploader import (
 from maxbridge.protocol.errors import MaxApiError
 from maxbridge.protocol.max_client import MaxClient
 from maxbridge.utils.constants import Opcode
+
+
+def test_upload_default_follows_working_directory(tmp_path, monkeypatch):
+    uploads = tmp_path / "uploads"
+    uploads.mkdir()
+    file = uploads / "photo.jpg"
+    file.write_bytes(b"photo")
+    other_root = tmp_path / "other"
+    other_root.mkdir()
+
+    monkeypatch.chdir(tmp_path)
+    uploader._validate_file("uploads/photo.jpg")
+    monkeypatch.chdir(other_root)
+    with pytest.raises(ValueError, match="outside allowed directories"):
+        uploader._validate_file(str(file))
+
+
+def test_resolved_allowed_dir_does_not_allow_symlink_components(tmp_path, monkeypatch):
+    uploads = tmp_path / "uploads"
+    uploads.mkdir()
+    file = uploads / "photo.jpg"
+    file.write_bytes(b"photo")
+    dir_link = tmp_path / "uploads-link"
+    dir_link.symlink_to(uploads, target_is_directory=True)
+    file_link = uploads / "photo-link.jpg"
+    file_link.symlink_to(file)
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(uploader, "_DEFAULT_ALLOWED_DIRS", [Path("uploads-link")])
+    uploader._validate_file(str(file))
+    for path in (file_link, dir_link / file.name):
+        with pytest.raises(ValueError, match="Symlinks not allowed"):
+            uploader._validate_file(str(path))
 
 
 @pytest.fixture
