@@ -18,6 +18,7 @@ from maxbridge.protocol.errors import MaxApiError, MaxConnectionError
 from maxbridge.protocol.max_client import MaxClient
 from maxbridge.tui.accounts_store import load_accounts
 from maxbridge.tui.app import _find_daemon_pid
+from maxbridge.tui.screens.chat_list import _resolve_dialog_titles
 from maxbridge.utils.constants import Opcode
 
 # ANSI colors
@@ -243,12 +244,6 @@ class Commander:
             await client.connect()
             response = await client.login_by_token(session.token, session.device_id)
             payload = response.get("payload") or {}
-            my_id = (payload.get("profile") or {}).get("contact", {}).get("id")
-            contact_names = {}
-            for contact in payload.get("contacts") or []:
-                user_id = contact.get("id") or contact.get("userId")
-                if user_id:
-                    contact_names[user_id] = _extract_user_name(contact) or str(user_id)
 
             _p(f"\n{C_BOLD}  Chats for [{account_id}]:{C_RESET}\n")
             chats = sorted(
@@ -259,20 +254,11 @@ class Commander:
                 key=lambda chat: chat.get("lastEventTime") or 0,
                 reverse=True,
             )
+            dialog_titles = await _resolve_dialog_titles(client, chats, payload)
             for chat in chats:
                 chat_id = chat.get("id") or chat["chatId"]
                 chat_type = chat.get("type", "?")
-                title = chat.get("title") or chat.get("name")
-                if not title and chat_type == "DIALOG":
-                    for participant in chat.get("participants") or {}:
-                        try:
-                            user_id = int(participant)
-                        except (TypeError, ValueError):
-                            continue
-                        if user_id and user_id != my_id:
-                            title = contact_names.get(user_id, f"User {user_id}")
-                            break
-                    title = title or "DM"
+                title = chat.get("title") or chat.get("name") or dialog_titles.get(chat_id)
                 _p(f"    {C_CYAN}{title or chat_id}{C_RESET} ({chat_type}) [id:{chat_id}]")
 
             if chats:

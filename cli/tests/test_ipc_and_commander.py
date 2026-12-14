@@ -241,3 +241,34 @@ async def test_commander_lists_login_chats_and_resolves_dialog_contacts(capsys):
     assert output.index("[id:-43]") < output.index("[id:-42]")
     client.invoke_method.assert_not_called()
     client.disconnect.assert_awaited_once()
+
+
+async def test_commander_resolves_non_contact_dialogs(capsys):
+    client = SimpleNamespace(
+        connect=AsyncMock(), disconnect=AsyncMock(),
+        invoke_method=AsyncMock(return_value={"payload": {
+            "contacts": [{"userId": "-7", "nick": "Service"}, {"id": "8", "username": "Bot"}],
+        }}),
+        login_by_token=AsyncMock(return_value={"payload": {
+            "profile": {"contact": {"id": "42"}},
+            "chats": [
+                {"id": -10, "type": "DIALOG", "participants": {42: {}, "-7": {}}},
+                {"id": -11, "type": "DIALOG",
+                 "participants": {"42": {}, "+8": {}, True: {}, 10: {}}},
+                {"id": -12, "type": "DIALOG", "participants": {"42": {}}},
+                {"id": -13, "type": "DIALOG", "name": "Named", "participants": {9: {}}},
+            ],
+        }}),
+    )
+    session = SimpleNamespace(token="dummy", device_id="device")
+    cli = SimpleNamespace(_connect_account=lambda _: (client, session))
+
+    await commander.Commander._show_chats(cli, "work")
+
+    client.invoke_method.assert_awaited_once_with(
+        opcode=Opcode.RESOLVE_USERS, payload={"contactIds": [-7, 8, 10]},
+    )
+    output = capsys.readouterr().out
+    for chat_id, title in [(-10, "Service"), (-11, "Bot"), (-12, "Избранное"), (-13, "Named")]:
+        assert f"{title}{commander.C_RESET} (DIALOG) [id:{chat_id}]" in output
+    client.disconnect.assert_awaited_once()

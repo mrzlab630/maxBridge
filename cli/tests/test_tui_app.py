@@ -6,7 +6,7 @@ import os
 import pathlib
 import stat
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
 from rich.text import Text
@@ -16,6 +16,7 @@ from maxbridge.tui.screens import chat_list as chat_list_screen
 from maxbridge.tui.screens import chat_view as chat_view_screen
 from maxbridge.tui.screens import qr as qr_screen
 from maxbridge.tui.screens import telegram as telegram_screen
+from maxbridge.utils.constants import MAX_USER_IDS, Opcode
 
 APP_PATH = pathlib.Path(__file__).resolve().parents[1] / "src/maxbridge/tui/app.py"
 APP_SPEC = importlib.util.spec_from_file_location("maxbridge_tui_app_under_test", APP_PATH)
@@ -638,6 +639,143 @@ def test_chat_list_renders_title_and_preview_literally(monkeypatch):
     assert option.id == "-42"
     assert "[/cyan] News" in option.prompt.plain
     assert "[@click=quit] Preview" in option.prompt.plain
+
+
+async def test_chat_list_batch_resolves_unnamed_dialogs(monkeypatch):
+    options = MagicMock(highlighted=None)
+    session = MagicMock()
+    screen = chat_list_screen.ChatListScreen(session, "work")
+    config = {"max": {}}
+    monkeypatch.setattr(type(screen), "app", SimpleNamespace(_config=config))
+    monkeypatch.setattr(screen, "query_one", lambda *_args: options)
+
+    missing_ids = [-7, *range(1000, 1000 + MAX_USER_IDS)]
+    chats = [
+        {"id": user_id, "type": "DIALOG", "participants": {"42": {}, f"{user_id:+d}": {}}}
+        for user_id in missing_ids
+    ]
+    chats.extend([
+        {"id": 10, "type": "DIALOG", "participants": {42: {}, 2: {}}},
+        {"id": 11, "type": "DIALOG", "participants": {"42": {}}},
+        {"id": 12, "type": "DIALOG", "title": "Named", "participants": {999: {}}},
+        {"id": 13, "type": "DIALOG", "participants": {True: {}, 4.5: {}, "x": {}}},
+        {"id": 14, "type": "DIALOG", "participants": {42: {}, -7: {}}},
+    ])
+    last_id = missing_ids[-1]
+    client = SimpleNamespace(
+        invoke_method=AsyncMock(side_effect=[
+            {"payload": {"contacts": [{"userId": "-7", "nick": "Service"}]}},
+            {"payload": {"contacts": [], "users": [{"id": str(last_id), "username": "Bot"}]}},
+        ]),
+        set_packet_callback=MagicMock(),
+    )
+    connect = AsyncMock(return_value=(client, {"payload": {
+        "profile": {"contact": {"id": "42"}},
+        "contacts": [{"id": "2", "username": "Saved Contact"}, {"id": "-7"}],
+        "chats": chats,
+    }}))
+    monkeypatch.setattr(chat_list_screen, "connect_and_login", connect)
+
+    await screen._load_chats.__wrapped__(screen)
+
+    connect.assert_awaited_once_with(session, config=config)
+    assert client.invoke_method.await_args_list == [
+        call(opcode=Opcode.RESOLVE_USERS, payload={"contactIds": missing_ids[:MAX_USER_IDS]}),
+        call(opcode=Opcode.RESOLVE_USERS, payload={"contactIds": [last_id]}),
+    ]
+    rendered = {
+        added.args[0].id: added.args[0].prompt.plain
+        for added in options.add_option.call_args_list[1:]
+    }
+    assert "Service" in rendered["-7"]
+    assert "Bot" in rendered[str(last_id)]
+    assert "Saved Contact" in rendered["10"]
+    assert "Избранное" in rendered["11"]
+    assert "Named" in rendered["12"]
+    assert "DM" in rendered["13"]
+    assert "Service" in rendered["14"]
+
+
+async def test_chat_list_renders_user_id_when_resolution_fails(monkeypatch):
+    options = MagicMock(highlighted=None)
+    screen = chat_list_screen.ChatListScreen(MagicMock(), "work")
+    monkeypatch.setattr(type(screen), "app", SimpleNamespace())
+    monkeypatch.setattr(screen, "query_one", lambda *_args: options)
+    client = SimpleNamespace(
+        invoke_method=AsyncMock(side_effect=TimeoutError),
+        set_packet_callback=MagicMock(),
+    )
+    connect = AsyncMock(return_value=(client, {"payload": {
+        "profile": {"contact": {"id": 42}},
+        "chats": [{"id": -42, "type": "DIALOG", "participants": {"42": {}, "7": {}}}],
+    }}))
+    monkeypatch.setattr(chat_list_screen, "connect_and_login", connect)
+
+    await screen._load_chats.__wrapped__(screen)
+
+    client.invoke_method.assert_awaited_once_with(
+        opcode=Opcode.RESOLVE_USERS, payload={"contactIds": [7]},
+    )
+    option = options.add_option.call_args.args[0]
+    assert option.id == "-42"
+    assert "User 7" in option.prompt.plain
+    client.set_packet_callback.assert_called_once()
+
+
+@pytest.mark.parametrize(("participants", "contact", "resolve_fails", "expected_name"), [
+    ({"42": {}, "-7": {}}, None, False, "Ada Lovelace"),
+    ({"42": {}, "-7": {}}, {"userId": "-7", "nick": "Saved Contact"}, False, "Saved Contact"),
+    ({"42": {}}, None, False, "Избранное"),
+    ({"42": {}, "-7": {}}, None, True, "DM"),
+])
+async def test_chat_view_shows_dialog_name(
+    monkeypatch, participants, contact, resolve_fails, expected_name,
+):
+    session = MagicMock()
+    screen = chat_view_screen.ChatViewScreen(session, -42, "work")
+    config = {"max": {}}
+    monkeypatch.setattr(type(screen), "app", SimpleNamespace(_config=config))
+    widgets = {widget_id: MagicMock() for widget_id in (
+        "#chat-log", "#chat-header-label", "#chat-input",
+    )}
+    monkeypatch.setattr(screen, "query_one", lambda widget_id, _: widgets[widget_id])
+    messages = [{"sender": -7, "text": "Hello"}] if "-7" in participants else []
+    responses = {
+        Opcode.RESOLVE_CHAT: {"chats": [{"type": "DIALOG", "participants": participants}]},
+        Opcode.RESOLVE_USERS: {"users": [{"id": "-7", "firstName": "Ada Lovelace"}]},
+        Opcode.GET_HISTORY: {"messages": messages},
+    }
+
+    async def invoke(*, opcode, payload):
+        if opcode == Opcode.RESOLVE_USERS and resolve_fails:
+            raise TimeoutError
+        return {"payload": responses[opcode]}
+
+    client = SimpleNamespace(invoke_method=AsyncMock(side_effect=invoke),
+                             set_packet_callback=MagicMock())
+    connect = AsyncMock(return_value=(client, {"payload": {
+        "profile": {"contact": {"id": "42"}},
+        "contacts": [contact] if contact else [],
+    }}))
+    monkeypatch.setattr(chat_view_screen, "connect_and_login", connect)
+
+    await screen._load.__wrapped__(screen)
+
+    connect.assert_awaited_once_with(session, config=config)
+    header = widgets["#chat-header-label"].update.call_args.args[0]
+    assert f"{expected_name} (DIALOG)" in header.plain
+    assert screen._chat_name == expected_name
+    resolves = [args for args in client.invoke_method.await_args_list
+                if args.kwargs["opcode"] == Opcode.RESOLVE_USERS]
+    if "-7" in participants and not contact:
+        assert resolves == [call(opcode=Opcode.RESOLVE_USERS, payload={"contactIds": [-7]})]
+    else:
+        assert not resolves
+    if messages:
+        rendered = widgets["#chat-log"].write.call_args.args[0]
+        sender = "-7" if resolve_fails else expected_name
+        assert Text.from_markup(rendered).plain == f"{sender} » Hello"
+    client.set_packet_callback.assert_called_once()
 
 
 async def test_chat_unmount_cancels_pending_sends_and_awaits_disconnect():

@@ -14,15 +14,51 @@ from textual.widgets import Input, Label, OptionList
 from textual.widgets.option_list import Option
 
 from maxbridge.auth.session import Session
-from maxbridge.cache.entity_cache import _extract_user_name
+from maxbridge.protocol.max_client import MaxClient
 from maxbridge.tui.helpers import connect_and_login
-from maxbridge.tui.screens.chat_view import ChatViewScreen
+from maxbridge.tui.screens.chat_view import (
+    ChatViewScreen,
+    _contact_names,
+    _dialog_participant_ids,
+    _parse_user_id,
+    _resolve_user_names,
+)
 from maxbridge.tui.styles import CYBERPUNK_CSS
 from maxbridge.utils.constants import Opcode
 from maxbridge.utils.logger import redact_secrets
 
 TEXT_PREVIEW_LEN = 40
 logger = logging.getLogger("maxbridge.tui.chat_list")
+
+
+async def _resolve_dialog_titles(
+    client: MaxClient, chats: list[dict], login_payload: dict,
+) -> dict[int, str]:
+    """Resolve display titles for unnamed dialogs in a login chat list."""
+    profile_contact = (login_payload.get("profile") or {}).get("contact") or {}
+    my_id = _parse_user_id(profile_contact.get("id"))
+    contact_names = _contact_names(login_payload.get("contacts") or [])
+    dialog_participants = {
+        chat_id: _dialog_participant_ids(chat)
+        for chat in chats
+        if (chat_id := chat.get("id") or chat.get("chatId"))
+        and chat.get("type") == "DIALOG"
+        and not (chat.get("title") or chat.get("name"))
+    }
+    peer_ids = {
+        pid for participants in dialog_participants.values()
+        for pid in participants if pid != my_id
+    }
+    await _resolve_user_names(client, peer_ids, contact_names)
+
+    titles: dict[int, str] = {}
+    for chat_id, participants in dialog_participants.items():
+        peer_id = next((pid for pid in participants if pid != my_id), None)
+        if peer_id is not None:
+            titles[chat_id] = contact_names.get(peer_id, f"User {peer_id}")
+        else:
+            titles[chat_id] = "Избранное" if participants else "DM"
+    return titles
 
 
 class ChatListScreen(Screen):
@@ -178,20 +214,15 @@ class ChatListScreen(Screen):
             if self._disconnect_task:
                 await asyncio.shield(self._disconnect_task)
                 self._disconnect_task = None
-            self._client, login_resp = await connect_and_login(self._session)
+            self._client, login_resp = await connect_and_login(
+                self._session, config=getattr(self.app, "_config", None),
+            )
             lp = login_resp.get("payload") or {}
-            my_id = lp.get("profile", {}).get("contact", {}).get("id")
 
-            # Имена контактов
-            contact_names: dict[int, str] = {}
-            for c in lp.get("contacts", []):
-                uid = c.get("id") or c.get("userId")
-                if uid:
-                    contact_names[uid] = _extract_user_name(c) or str(uid)
-
-            chats_data = lp.get("chats", [])
+            chats_data = lp.get("chats") or []
             chats_data.sort(
                 key=lambda c: c.get("lastEventTime", 0), reverse=True)
+            dialog_titles = await _resolve_dialog_titles(self._client, chats_data, lp)
 
             self._chat_ids.clear()
             for chat in chats_data:
@@ -199,14 +230,7 @@ class ChatListScreen(Screen):
                 if not cid:
                     continue
                 ctype = chat.get("type", "?")
-                title = chat.get("title") or chat.get("name", "")
-                if not title and ctype == "DIALOG":
-                    for pid_str in chat.get("participants", {}):
-                        pid = int(pid_str) if str(pid_str).isdigit() else 0
-                        if pid and pid != my_id:
-                            title = contact_names.get(pid, f"User {pid}")
-                            break
-                    title = title or "DM"
+                title = chat.get("title") or chat.get("name") or dialog_titles.get(cid, "")
                 last_msg = chat.get("lastMessage", {})
                 last_text = (last_msg.get("text", "") or "")[:TEXT_PREVIEW_LEN]
                 self._chat_ids.append(cid)
