@@ -5,6 +5,7 @@ import hashlib
 import logging
 import multiprocessing
 import socket
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -419,6 +420,6 @@ async def test_non_polling_http_409_is_not_a_polling_conflict():
 
 
 def test_operational_source_does_not_log_chat_identity():
-    source = open(control_bot_module.__file__, encoding="utf-8").read()
+    source = Path(control_bot_module.__file__).read_text(encoding="utf-8")
 
     assert "chat_id=%s" not in source

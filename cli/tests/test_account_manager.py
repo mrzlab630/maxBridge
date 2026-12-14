@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -363,7 +364,7 @@ class TestAccountManagerConnectAll:
         new = manager.add_account("account_2", {"session_file": new_path})
         first.session.save("first-device", "first-token", "800")
         new.session.save("new-device", "new-token", "800")
-        before = open(first_path, "rb").read()
+        before = Path(first_path).read_bytes()
 
         duplicate_of = await manager.find_duplicate_account(
             "800",
@@ -372,7 +373,7 @@ class TestAccountManagerConnectAll:
         new.session.clear()
 
         assert duplicate_of == "default"
-        assert open(first_path, "rb").read() == before
+        assert Path(first_path).read_bytes() == before
         assert first.session.exists() is True
         assert new.session.exists() is False
 

@@ -163,6 +163,8 @@ def test_cli_passes_resolved_checkout_paths_to_daemon(tmp_path, monkeypatch):
     daemon_cls = MagicMock(return_value=daemon)
     monkeypatch.setattr(main_module, "MaxBridgeDaemon", daemon_cls)
     monkeypatch.setattr(main_module, "setup_logging", MagicMock())
+    setup_error_logging = MagicMock()
+    monkeypatch.setattr(main_module, "setup_error_logging", setup_error_logging)
     monkeypatch.setattr(main_module, "_drain_background_tasks", AsyncMock())
     monkeypatch.setattr("sys.argv", ["maxbridge", "-c", str(config_path)])
     monkeypatch.setattr(main_module.os, "chdir", MagicMock())
@@ -175,6 +177,7 @@ def test_cli_passes_resolved_checkout_paths_to_daemon(tmp_path, monkeypatch):
     assert resolved.runtime_root == checkout
     assert resolved.telegram_config_path == checkout / "data" / "telegram.json"
     main_module.os.chdir.assert_called_once_with(checkout)
+    setup_error_logging.assert_called_once_with(checkout)
 
 
 def test_register_accounts_loads_dynamic_store_with_config_priority(tmp_path):

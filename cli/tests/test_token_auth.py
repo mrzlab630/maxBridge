@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import os
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -38,14 +39,14 @@ class TestTokenAuth:
         path = os.path.join(tmp_dir, "unknown-identity.session")
         session = Session(path, encryptor)
         session.save("dev123", "tok123")
-        before = open(path, "rb").read()
+        before = Path(path).read_bytes()
         client = MagicMock()
         client.login_by_token = AsyncMock(return_value={"payload": {}})
 
         await login_with_token(client, session)
 
         assert session.max_contact_id is None
-        assert open(path, "rb").read() == before
+        assert Path(path).read_bytes() == before
 
     @pytest.mark.asyncio
     async def test_invalid_token_clears_session_and_raises_auth_required(self, tmp_dir,
@@ -123,7 +124,7 @@ class TestTokenAuth:
         path = os.path.join(tmp_dir, "preserved-rejected.session")
         session = Session(path, encryptor)
         session.save("dev123", "tok123")
-        before = open(path, "rb").read()
+        before = Path(path).read_bytes()
         client = MagicMock()
         client.login_by_token = AsyncMock(side_effect=RuntimeError("token expired"))
 
@@ -135,4 +136,4 @@ class TestTokenAuth:
             )
 
         assert session.exists()
-        assert open(path, "rb").read() == before
+        assert Path(path).read_bytes() == before
