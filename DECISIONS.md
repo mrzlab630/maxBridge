@@ -30,8 +30,14 @@
 - Publish a complete attachment-bearing message directly; otherwise refetch recent history by chat and message ID and publish the recovered message.
 - Count unresolved attempts and log sanitized diagnostics instead of silently dropping media.
 
-## ADR 006 — December 2026 MAX wire migration baseline
+## ADR 006 — December 2026 MAX binary wire migration (`proto=10`)
 
-- Target `wss://api.oneme.ru/websocket`; the legacy `ws-api.oneme.ru` endpoint is no longer usable.
-- Phase 1 will replace JSON text `ver=11` with binary `proto=10` using a 10-byte big-endian header, MsgPack, and LZ4 block compression.
-- Keep the wire change behind the MAX adapter. Phase 0 records the baseline and adds dependency floors; it does not change the transport.
+- Target `wss://api.oneme.ru/websocket`; the legacy `ws-api.oneme.ru` endpoint is dead (`NXDOMAIN`).
+- Replaced legacy JSON text `ver=11` with binary `proto=10` framing in `protocol/framing.py` (10-byte big-endian header, MsgPack with `ExtType(1)` bigint fallback, optional LZ4 block compression, signed `int16` sequence wrapping, empty-body `{}`).
+- Updated `HELLO` / browser headers (`appVersion: 26.11.9`, Chrome 152, `clientSessionId`, `pushDeviceType: WEBPUSH`), photo/file uploads (`opcode 80` / `opcode 87` + `opcode 136` `NOTIF_ATTACH` waiter), and explicit config propagation into `MaxClient`.
+
+## ADR 007 — Canonical Telegram `/auth` recovery and transport hardening
+
+- Telegram `/auth` must re-activate accounts via `AccountManager.activate_reauthenticated_account()` so duplicate checks, canonical producer state, and packet callbacks are restored without restarting the daemon.
+- `TelegramControlBot` shares `config.telegram_config_path`, live-reloads alongside `TelegramForwarder` without clearing a latched `external_conflict`, discovers bot username via `getMe`, and uses `link_preview_options`.
+- `TelegramForwarder` uses HTML-safe truncation, streaming `_download` size enforcement with SSRF host/IP filtering, OK video CDN header handling, and `HTTP 429` retry; `token_auth` preserves sessions on transport/TLS/WebSocket errors.
