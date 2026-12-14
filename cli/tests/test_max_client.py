@@ -150,6 +150,68 @@ async def test_upload_complete_resolves_waiter_and_still_dispatches(connected):
     assert not client._attachment_waiters
 
 
+async def test_disconnect_cancels_running_packet_callback(connected):
+    client, ws = connected
+    started = asyncio.Event()
+    cleaned_up = asyncio.Event()
+
+    async def callback(_client, _packet):
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            cleaned_up.set()
+
+    client.set_packet_callback(callback)
+    ws.incoming.put_nowait(encode_frame(cmd=0, seq=1, opcode=42, payload={}))
+    await asyncio.wait_for(started.wait(), timeout=1)
+
+    assert len(client._callback_tasks) == 1
+    await client.disconnect()
+    assert cleaned_up.is_set()
+    assert not client._callback_tasks
+
+
+@pytest.mark.parametrize("failure_source", ["receive", "keepalive"])
+async def test_transport_failure_schedules_tracked_reconnect(failure_source):
+    class FailedConnection(_DummyConnection):
+        async def __anext__(self):
+            raise OSError("connection lost")
+
+    client = MaxClient(config={})
+    client._connection = FailedConnection()
+    client._is_logged_in = True
+    client.invoke_method = AsyncMock(side_effect=OSError("connection lost"))
+    reconnect = AsyncMock()
+    client.set_reconnect_callback(reconnect)
+
+    if failure_source == "receive":
+        await client._recv_loop()
+    else:
+        await client._keepalive_loop()
+
+    assert len(client._reconnect_tasks) == 1
+    await next(iter(client._reconnect_tasks))
+    reconnect.assert_awaited_once_with()
+    assert not client._reconnect_tasks
+    await client.disconnect()
+
+
+async def test_qr_password_challenge_keeps_client_unauthenticated():
+    client = MaxClient(config={})
+    response = {"payload": {"passwordChallenge": {"trackId": "challenge"}}}
+    client.invoke_method = AsyncMock(side_effect=[response, {"payload": {}}])
+
+    assert await client.login_by_qr("qr") == response
+    assert not client._is_logged_in
+    assert client._keepalive_task is None
+
+    await client.check_password("challenge", "password")
+    assert client._is_logged_in
+    assert client._keepalive_task is not None
+    await client.disconnect()
+
+
 async def test_attachment_waiter_cancellation_and_disconnect(connected):
     client, _ = connected
     task = asyncio.create_task(client.wait_for_attachment(7))

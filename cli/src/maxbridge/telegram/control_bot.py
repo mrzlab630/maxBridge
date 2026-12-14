@@ -7,6 +7,7 @@ import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import aiohttp
@@ -20,13 +21,21 @@ from maxbridge.auth.qr_auth import (
 )
 from maxbridge.client.account_manager import AccountManager
 from maxbridge.ipc.stats import StatsCollector
-from maxbridge.telegram.config import TelegramConfig, load_telegram_config
+from maxbridge.telegram.config import (
+    TelegramConfig,
+    TelegramConfigSnapshot,
+    load_telegram_config,
+    load_telegram_config_snapshot,
+    telegram_config_path,
+)
+from maxbridge.telegram.forwarder import truncate_html
 from maxbridge.telegram.polling_lease import TelegramPollingLease
 
 logger = logging.getLogger("maxbridge.telegram.control_bot")
 
 _API = "https://api.telegram.org/bot{token}/{method}"
 _MAX_TEXT = 4096
+_MAX_CAPTION = 1024
 _POLL_TIMEOUT = 30
 _RETRY_DELAY = 3
 _TRANSIENT_REQUEST_ERRORS = (
@@ -75,11 +84,17 @@ class TelegramControlBot:
 
     def __init__(self, account_manager: AccountManager, stats: StatsCollector,
                  bot_username: str = "msgMaxBridge_bot",
-                 status_provider: Callable[[], dict[str, Any]] | None = None) -> None:
+                 status_provider: Callable[[], dict[str, Any]] | None = None,
+                 config_path: str | Path | None = None) -> None:
         self._manager = account_manager
         self._stats = stats
-        self._bot_username = bot_username.lower().lstrip("@")
+        self._configured_bot_username = bot_username.lower().lstrip("@")
+        self._bot_username = self._configured_bot_username
         self._status_provider = status_provider
+        self._config_path = telegram_config_path(config_path)
+        self._observed_fingerprint: str | None = None
+        self._reload_lock = asyncio.Lock()
+        self._uses_default_config_path = config_path is None
         self._config: TelegramConfig | None = None
         self._http: aiohttp.ClientSession | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -117,24 +132,60 @@ class TelegramControlBot:
         self._status_provider = provider
 
     async def start(self) -> None:
-        if self._poll_task and not self._poll_task.done():
-            return
+        async with self._reload_lock:
+            if self.is_ready or self._conflict_state == "external_conflict":
+                return
+
+            if self._uses_default_config_path and self._config_path == telegram_config_path():
+                await self._start_polling(load_telegram_config())
+                # The default loader doesn't report a fingerprint; observe it on reload.
+                self._observed_fingerprint = None
+            else:
+                snapshot = load_telegram_config_snapshot(self._config_path)
+                await self._start_polling(snapshot.config or TelegramConfig())
+                self._observed_fingerprint = snapshot.fingerprint
+
+    @property
+    def observed_fingerprint(self) -> str | None:
+        return self._observed_fingerprint
+
+    async def reload(self, snapshot: TelegramConfigSnapshot | None = None) -> bool:
+        """Apply changes to polling without reopening a latched external conflict."""
+        async with self._reload_lock:
+            snapshot = snapshot or load_telegram_config_snapshot(self._config_path)
+            if snapshot.fingerprint == self._observed_fingerprint:
+                return False
+            config = snapshot.config
+            if self._conflict_state == "external_conflict" or config is None:
+                self._observed_fingerprint = snapshot.fingerprint
+                return False
+            should_poll = bool(config.enabled and config.bot_token and config.chat_id)
+            if config == self._config and self.is_ready == should_poll:
+                self._observed_fingerprint = snapshot.fingerprint
+                return False
+            self._observed_fingerprint = None
+            await self._stop_polling()
+            await self._start_polling(config)
+            self._observed_fingerprint = snapshot.fingerprint
+            return True
+
+    async def _start_polling(self, config: TelegramConfig) -> None:
         if self._conflict_state == "external_conflict":
             return
-
-        self._config = load_telegram_config()
+        self._config = config
+        self._bot_username = self._configured_bot_username
         self._loop = asyncio.get_running_loop()
-        if not self._config.enabled:
+        if not config.enabled:
             self._conflict_state = "disabled"
             logger.info("Telegram control bot disabled")
             return
-        if not self._config.bot_token or not self._config.chat_id:
+        if not config.bot_token or not config.chat_id:
             self._conflict_state = "disabled"
             logger.warning("Telegram control bot: missing bot_token or chat_id")
             return
 
         self._conflict_state = "starting"
-        lease = TelegramPollingLease(self._config.bot_token)
+        lease = TelegramPollingLease(config.bot_token)
         try:
             lease.acquire()
         except Exception:
@@ -146,11 +197,16 @@ class TelegramControlBot:
                 timeout=aiohttp.ClientTimeout(total=_POLL_TIMEOUT + 10),
             )
             self._offset = await self._bootstrap_offset()
+            response = await self._call("getMe", {})
+            result = response.get("result") if response else None
+            username = result.get("username") if isinstance(result, dict) else None
+            if isinstance(username, str) and username:
+                self._bot_username = username.lower().lstrip("@")
         except TelegramPollingExternalConflict:
             self._record_external_conflict()
             await self._release_polling_resources()
             return
-        except Exception:
+        except (Exception, asyncio.CancelledError):
             await self._release_polling_resources()
             self._conflict_state = "stopped"
             raise
@@ -160,10 +216,15 @@ class TelegramControlBot:
         logger.info("Telegram control bot polling enabled")
 
     async def stop(self) -> None:
+        async with self._reload_lock:
+            await self._stop_polling()
+
+    async def _stop_polling(self) -> None:
+        self._loop = None
+        self._polling_enabled = False
         if self._poll_task and not self._poll_task.done():
             self._poll_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._poll_task
+            await asyncio.gather(self._poll_task, return_exceptions=True)
         self._poll_task = None
 
         for task in list(self._auth_tasks.values()):
@@ -178,23 +239,23 @@ class TelegramControlBot:
         self._pending_secret_prompts.clear()
 
         await self._release_polling_resources()
-        self._polling_enabled = False
         if self._conflict_state != "external_conflict":
             self._conflict_state = "stopped"
-        self._loop = None
 
     def request_auth_nowait(self, account_id: str, exc: Exception) -> None:
         """Schedule QR auth in Telegram after auth/session failure."""
-        if not self._loop or self._loop.is_closed() or not self._config or not self._http:
+        loop, http = self._loop, self._http
+        if not loop or loop.is_closed() or not self._config or not http:
             logger.warning("Telegram control bot is not ready for auth request: %s", account_id)
             return
 
         reason = str(exc) or exc.__class__.__name__
 
         def _schedule() -> None:
-            self._start_auth_task(account_id, reason, requested_by="auto")
+            if self._loop is loop and self._http is http:
+                self._start_auth_task(account_id, reason, requested_by="auto")
 
-        self._loop.call_soon_threadsafe(_schedule)
+        loop.call_soon_threadsafe(_schedule)
 
     async def _bootstrap_offset(self) -> int:
         updates = await self._get_updates(timeout=0)
@@ -394,7 +455,7 @@ class TelegramControlBot:
             await self._send_message(
                 "❌ <b>Не удалось выполнить QR авторизацию</b>\n"
                 f"Аккаунт: <code>{_esc(account_id)}</code>\n"
-                f"<pre>{_esc(str(exc))[:1000]}</pre>",
+                f"<pre>{truncate_html(_esc(str(exc)), 1000)}</pre>",
                 chat_id=reply_chat_id,
             )
             return
@@ -403,13 +464,17 @@ class TelegramControlBot:
                 await account.connection.release_raw_client()
 
         try:
-            await account.connect()
+            activate = getattr(self._manager, "activate_reauthenticated_account", None)
+            if activate is None:
+                await account.connect()
+            else:
+                await activate(account_id)
         except Exception as exc:
             logger.exception("Reconnect after QR auth failed for '%s'", account_id)
             await self._send_message(
-                "⚠️ <b>Сессия обновлена, но переподключение не удалось</b>\n"
+                "⚠️ <b>Не удалось активировать сессию MAX</b>\n"
                 f"Аккаунт: <code>{_esc(account_id)}</code>\n"
-                f"<pre>{_esc(str(exc))[:1000]}</pre>",
+                f"<pre>{truncate_html(_esc(str(exc)), 1000)}</pre>",
                 chat_id=reply_chat_id,
             )
             return
@@ -520,9 +585,9 @@ class TelegramControlBot:
             return None
         payload = {
             "chat_id": chat_id or self._default_chat_id,
-            "text": text[:_MAX_TEXT],
+            "text": truncate_html(text, _MAX_TEXT),
             "parse_mode": "HTML",
-            "disable_web_page_preview": True,
+            "link_preview_options": {"is_disabled": True},
         }
         return await self._call("sendMessage", payload)
 
@@ -534,7 +599,7 @@ class TelegramControlBot:
         form = aiohttp.FormData()
         form.add_field("chat_id", chat_id or self._default_chat_id)
         form.add_field("photo", file_bytes, filename=filename, content_type="image/png")
-        form.add_field("caption", caption[:1024])
+        form.add_field("caption", truncate_html(caption, _MAX_CAPTION))
         form.add_field("parse_mode", "HTML")
         return await self._call_form("sendPhoto", form)
 
@@ -700,7 +765,7 @@ class TelegramControlBot:
                     f"{_esc(method)}: {_esc(error)}",
                 )
 
-        return "\n".join(lines)[:_MAX_TEXT]
+        return truncate_html("\n".join(lines), _MAX_TEXT)
 
     def _format_password_prompt(self, account_id: str,
                                 challenge: dict[str, Any]) -> str:
@@ -716,7 +781,7 @@ class TelegramControlBot:
             lines.append(f"Подсказка: <code>{_esc(hint)}</code>")
         if email:
             lines.append(f"Email: <code>{_esc(_mask_email(email))}</code>")
-        return "\n".join(lines)[:_MAX_TEXT]
+        return truncate_html("\n".join(lines), _MAX_TEXT)
 
     def _format_status(self) -> str:
         accounts = self._manager.status()
@@ -858,7 +923,7 @@ class TelegramControlBot:
             lines.extend(["", "<b>💡 Что сделать</b>"])
             lines.extend(f"• {_esc(item)}" for item in actions)
 
-        return "\n".join(lines)[:_MAX_TEXT]
+        return truncate_html("\n".join(lines), _MAX_TEXT)
 
     def _format_error_lines(self, errors: list[dict[str, Any]]) -> list[str]:
         lines: list[str] = ["• Последние события:"]
@@ -878,7 +943,7 @@ class TelegramControlBot:
         return (
             "⚠️ <b>Требуется повторная авторизация MAX</b>\n"
             f"Аккаунт: <code>{_esc(account_id)}</code>\n"
-            f"<pre>{_esc(reason)[:1000]}</pre>\n"
+            f"<pre>{truncate_html(_esc(reason), 1000)}</pre>\n"
             f"Можно также вручную запросить новый QR: <code>/auth {_esc(account_id)}</code>"
         )
 
@@ -906,12 +971,12 @@ class TelegramControlBot:
             f"🔐 <b>QR для входа в MAX</b>\nАккаунт: <code>{_esc(account_id)}</code>",
         ]
         if reason and reason != "Manual Telegram /auth request":
-            parts.append(f"<pre>{_esc(reason)[:500]}</pre>")
+            parts.append(f"<pre>{truncate_html(_esc(reason), 500)}</pre>")
         parts.append(
             f'<a href="{html.escape(qr_link, quote=True)}">Открыть ссылку авторизации</a>',
         )
         parts.append("Если картинка не читается, откройте ссылку вручную.")
-        return "\n".join(parts)[:1024]
+        return truncate_html("\n".join(parts), _MAX_CAPTION)
 
     def _format_qr_message(self, account_id: str, qr_link: str, reason: str) -> str:
         qr_text = render_qr_text(qr_link)
@@ -919,14 +984,14 @@ class TelegramControlBot:
             f"🔐 <b>QR для входа в MAX</b>\nАккаунт: <code>{_esc(account_id)}</code>",
         ]
         if reason and reason != "Manual Telegram /auth request":
-            parts.append(f"<pre>{_esc(reason)[:800]}</pre>")
+            parts.append(f"<pre>{truncate_html(_esc(reason), 800)}</pre>")
         if qr_text and qr_text != qr_link:
             parts.append(f"<pre>{_esc(qr_text)}</pre>")
         parts.append(
             f'<a href="{html.escape(qr_link, quote=True)}">Открыть ссылку авторизации</a>',
         )
         parts.append("После успешного входа QR будет удалён из чата.")
-        return "\n".join(parts)[:_MAX_TEXT]
+        return truncate_html("\n".join(parts), _MAX_TEXT)
 
 
 def _esc(value: str) -> str:

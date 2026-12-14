@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from maxbridge.auth.identity import DuplicateMaxIdentityError, MaxIdentityUnavailableError
 from maxbridge.client.account_manager import AccountManager
 from maxbridge.client.connection import MaxConnection
 from maxbridge.protocol.errors import MaxAuthRequiredError
@@ -84,6 +85,79 @@ def _install_client_factory(monkeypatch, clients: list[MagicMock]) -> None:
         session.max_contact_id = client.auth_identity
 
     monkeypatch.setattr("maxbridge.client.connection.login_with_token", login)
+
+
+class TestAccountManagerReauthentication:
+    @pytest.mark.parametrize("initial_state", ["auth_required", "no_session"])
+    async def test_reauthenticated_account_becomes_canonical(self, initial_state):
+        manager = AccountManager(MagicMock())
+        account = _mock_account("42", has_session=False)
+        _install(manager, recovered=account)
+        manager._set_state("recovered", initial_state)
+        callback = AsyncMock()
+        manager.set_packet_callback("recovered", callback)
+
+        await manager.activate_reauthenticated_account("recovered")
+
+        account.connect.assert_awaited_once_with()
+        account.set_packet_callback.assert_called_once_with(callback)
+        account.connection.set_producer_enabled.assert_called_with(True)
+        assert manager.status()["recovered"]["canonical"]
+
+    async def test_duplicate_reauthenticated_session_is_cleared(self):
+        manager = AccountManager(MagicMock())
+        existing = _mock_account("42")
+        existing.verify_identity = AsyncMock(return_value="42")
+        recovered = _mock_account("0042")
+        _install(manager, existing=existing, recovered=recovered)
+        manager._session_accounts.add("recovered")
+        manager._set_state("recovered", "canonical")
+
+        with pytest.raises(DuplicateMaxIdentityError) as raised:
+            await manager.activate_reauthenticated_account("recovered")
+
+        assert raised.value.duplicate_of == "existing"
+        recovered.session.clear.assert_called_once_with()
+        recovered.connect.assert_not_awaited()
+        recovered.connection.set_producer_enabled.assert_called_once_with(False)
+        assert manager.status()["recovered"]["duplicate_of"] == "existing"
+        assert not manager.status()["recovered"]["canonical"]
+
+    async def test_missing_reauthenticated_identity_never_connects(self):
+        manager = AccountManager(MagicMock())
+        account = _mock_account(None)
+        _install(manager, recovered=account)
+
+        with pytest.raises(MaxIdentityUnavailableError):
+            await manager.activate_reauthenticated_account("recovered")
+
+        account.connect.assert_not_awaited()
+
+    async def test_failed_reauthentication_connect_can_be_retried(self):
+        manager = AccountManager(MagicMock())
+        account = _mock_account("42")
+        account.connect.side_effect = [TimeoutError(), None]
+        _install(manager, recovered=account)
+        manager._set_state("recovered", "no_session")
+
+        with pytest.raises(TimeoutError):
+            await manager.activate_reauthenticated_account("recovered")
+
+        assert manager.status()["recovered"]["reason"] == "no_session"
+        assert "recovered" not in manager._session_accounts
+        await manager.activate_reauthenticated_account("recovered")
+        assert manager.status()["recovered"]["canonical"]
+
+    async def test_arbitration_rejection_disconnects_reauthenticated_account(self):
+        manager = AccountManager(MagicMock())
+        account = _mock_account("42")
+        _install(manager, recovered=account)
+        manager._authenticated = AsyncMock(return_value="rejected")
+
+        with pytest.raises(RuntimeError, match="rejected by MAX identity arbitration"):
+            await manager.activate_reauthenticated_account("recovered")
+
+        account.disconnect.assert_awaited_once_with()
 
 
 class TestAccountManagerConnectAll:

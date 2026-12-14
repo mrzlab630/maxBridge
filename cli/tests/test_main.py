@@ -55,6 +55,13 @@ async def _reload_daemon(tmp_path, monkeypatch):
     daemon._telegram_config_path = path
     daemon._telegram = forwarder
     daemon._control_bot = MagicMock()
+    daemon._control_bot.observed_fingerprint = forwarder.observed_fingerprint
+
+    async def reload_control_bot(snapshot):
+        daemon._control_bot.observed_fingerprint = snapshot.fingerprint
+        return True
+
+    daemon._control_bot.reload = AsyncMock(side_effect=reload_control_bot)
     daemon._sync_telegram_error_handler = MagicMock()
     return daemon, forwarder, bus, path
 
@@ -101,7 +108,12 @@ class TestTelegramConfigReload:
         assert bus.subscriber_count == 1
         forwarder._send_text.assert_awaited_once()
         daemon._sync_telegram_error_handler.assert_called_once_with()
-        assert daemon._control_bot.mock_calls == []
+        daemon._control_bot.reload.assert_awaited_once()
+        snapshot = daemon._control_bot.reload.await_args.args[0]
+        assert snapshot.config.bot_token == "token"
+        assert snapshot.fingerprint == forwarder.observed_fingerprint
+        assert not await daemon._reload_telegram_config_if_changed()
+        daemon._control_bot.reload.assert_awaited_once()
         await forwarder.stop()
 
     @pytest.mark.asyncio
@@ -127,6 +139,24 @@ class TestTelegramConfigReload:
         assert session is not None and session.closed
         forwarder._send_text.assert_not_awaited()
         assert daemon._sync_telegram_error_handler.call_count == 2
+        assert daemon._control_bot.reload.await_count == 2
+        assert not daemon._control_bot.reload.await_args.args[0].config.enabled
+        await forwarder.stop()
+
+    async def test_watcher_retries_failed_control_bot_reload(self, tmp_path, monkeypatch):
+        daemon, forwarder, _, path = await _reload_daemon(tmp_path, monkeypatch)
+        reload_control_bot = daemon._control_bot.reload.side_effect
+        daemon._control_bot.reload.side_effect = RuntimeError("lease unavailable")
+        save_telegram_config(TelegramConfig(True, "token", "chat"), path)
+
+        with pytest.raises(RuntimeError, match="lease unavailable"):
+            await daemon._reload_telegram_config_if_changed()
+        assert forwarder.is_ready
+
+        daemon._control_bot.reload.side_effect = reload_control_bot
+        assert await daemon._reload_telegram_config_if_changed()
+        assert daemon._control_bot.reload.await_count == 2
+        daemon._sync_telegram_error_handler.assert_called_once_with()
         await forwarder.stop()
 
     @pytest.mark.asyncio
@@ -178,6 +208,16 @@ def test_cli_passes_resolved_checkout_paths_to_daemon(tmp_path, monkeypatch):
     assert resolved.telegram_config_path == checkout / "data" / "telegram.json"
     main_module.os.chdir.assert_called_once_with(checkout)
     setup_error_logging.assert_called_once_with(checkout)
+
+
+def test_daemon_gives_both_telegram_components_the_same_resolved_path(tmp_path, monkeypatch):
+    config = ResolvedConfig({}, source_path=None, runtime_root=tmp_path)
+    monkeypatch.setattr(main_module, "TokenEncryptor", MagicMock())
+
+    daemon = MaxBridgeDaemon(config)
+
+    assert daemon._telegram._config_path == daemon._control_bot._config_path
+    assert daemon._control_bot._config_path == config.telegram_config_path
 
 
 def test_register_accounts_loads_dynamic_store_with_config_priority(tmp_path):

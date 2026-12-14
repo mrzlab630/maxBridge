@@ -1,11 +1,14 @@
 """Token-based re-authentication for MAX (using saved session)."""
 
+import asyncio
 import logging
 from typing import Any
 
+from websockets.exceptions import WebSocketException
+
 from maxbridge.auth.identity import extract_max_contact_id
 from maxbridge.auth.session import Session
-from maxbridge.protocol.errors import MaxApiError, MaxAuthRequiredError
+from maxbridge.protocol.errors import MaxApiError, MaxAuthRequiredError, MaxConnectionError
 from maxbridge.protocol.max_client import MaxClient
 
 logger = logging.getLogger("maxbridge.auth.token")
@@ -54,19 +57,23 @@ async def login_with_token(
 
 def _is_auth_rejection(exc: Exception) -> bool:
     """Detect explicit auth rejection from MAX or gateway layers."""
+    if isinstance(exc, (OSError, TimeoutError, asyncio.TimeoutError,
+                        MaxConnectionError, WebSocketException)):
+        return False
+
     if isinstance(exc, MaxApiError):
         code = exc.error_code.lower()
-        if any(marker in code for marker in ("token", "auth", "login.token", "unauthorized")):
-            return True
+        return code != "auth.request.forbidden" and ("token" in code or "unauthorized" in code)
 
     error_str = str(exc).lower()
     return any(
         kw in error_str
         for kw in (
-            "expired",
-            "invalid",
+            "token expired",
+            "token invalid",
+            "invalid token",
+            "expired token",
             "unauthorized",
-            "forbidden",
             "login.token",
             "auth.token",
         )

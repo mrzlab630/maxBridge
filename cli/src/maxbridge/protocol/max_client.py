@@ -91,6 +91,8 @@ class MaxClient:
         self._pending: dict[int, asyncio.Future] = {}
         self._attachment_waiters: dict[str, asyncio.Future[bool]] = {}
         self._heartbeat_tasks: set[asyncio.Task] = set()
+        self._callback_tasks: set[asyncio.Task] = set()
+        self._reconnect_tasks: set[asyncio.Task] = set()
         self._recv_task: asyncio.Task | None = None
         self._keepalive_task: asyncio.Task | None = None
         self._packet_callback: PacketCallback | None = None
@@ -146,9 +148,10 @@ class MaxClient:
         for waiter in self._attachment_waiters.values():
             waiter.cancel()
         self._attachment_waiters.clear()
-        for task in self._heartbeat_tasks:
-            task.cancel()
-            tasks_to_wait.append(task)
+        for task in self._heartbeat_tasks | self._callback_tasks:
+            if task is not current:
+                task.cancel()
+                tasks_to_wait.append(task)
 
         keepalive_task = self._keepalive_task
         self._keepalive_task = None
@@ -181,7 +184,7 @@ class MaxClient:
                     fut.exception()
         self._pending.clear()
 
-    def set_packet_callback(self, callback: PacketCallback) -> None:
+    def set_packet_callback(self, callback: PacketCallback | None) -> None:
         """Set callback for incoming server-push packets."""
         self._packet_callback = callback
 
@@ -408,8 +411,9 @@ class MaxClient:
         )
         payload = response.get("payload", {})
         raise_for_payload(payload, context="QR login")
-        self._is_logged_in = True
-        self._start_keepalive()
+        if not isinstance(payload.get("passwordChallenge"), dict):
+            self._is_logged_in = True
+            self._start_keepalive()
         return response
 
     async def check_password(self, track_id: str, password: str) -> dict[str, Any]:
@@ -435,21 +439,17 @@ class MaxClient:
         """Periodic keepalive ping."""
         try:
             while self._is_logged_in and self._connection:
-                try:
-                    await asyncio.wait_for(
-                        self.invoke_method(1, {"interactive": False}),
-                        timeout=self._keepalive_timeout,
-                    )
-                except asyncio.TimeoutError:
-                    logger.warning("Keepalive timeout")
-                    self._schedule_reconnect()
-                    return
-                except Exception as e:
-                    logger.warning("Keepalive error: %s", e)
-                    break
+                await asyncio.wait_for(
+                    self.invoke_method(1, {"interactive": False}),
+                    timeout=self._keepalive_timeout,
+                )
                 await asyncio.sleep(self._keepalive_interval)
         except asyncio.CancelledError:
             pass
+        except Exception as exc:
+            if not self._closing:
+                logger.warning("Keepalive failed: %s: %s", type(exc).__name__, exc)
+                self._schedule_reconnect()
 
     # ── Receive loop ────────────────────────────────────────
 
@@ -507,9 +507,9 @@ class MaxClient:
                     self._heartbeat_tasks.add(task)
                     task.add_done_callback(self._heartbeat_tasks.discard)
                 elif self._packet_callback:
-                    asyncio.create_task(
-                        self._safe_callback(packet)
-                    )
+                    task = asyncio.create_task(self._safe_callback(packet))
+                    self._callback_tasks.add(task)
+                    task.add_done_callback(self._callback_tasks.discard)
                 else:
                     logger.debug("<< unhandled op=%s seq=%s", op, seq)
         except ConnectionClosed:
@@ -517,15 +517,24 @@ class MaxClient:
             self._schedule_reconnect()
         except asyncio.CancelledError:
             pass
+        except Exception as exc:
+            if not self._closing:
+                logger.warning("WebSocket receive failed: %s: %s", type(exc).__name__, exc)
+                self._schedule_reconnect()
+        else:
+            self._schedule_reconnect()
 
     async def _safe_callback(self, packet: dict[str, Any]) -> None:
         """Call packet callback with error protection."""
         try:
-            await self._packet_callback(self, packet)
+            if self._packet_callback is not None:
+                await self._packet_callback(self, packet)
         except Exception:
             logger.exception("Packet callback error")
 
     def _schedule_reconnect(self) -> None:
-        if self._closing or self._reconnect_callback is None:
+        if self._closing or self._reconnect_callback is None or self._reconnect_tasks:
             return
-        asyncio.create_task(self._reconnect_callback())
+        task = asyncio.create_task(self._reconnect_callback())
+        self._reconnect_tasks.add(task)
+        task.add_done_callback(self._reconnect_tasks.discard)

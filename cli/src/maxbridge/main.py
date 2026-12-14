@@ -160,7 +160,11 @@ class MaxBridgeDaemon:
             self._manager,
             config_path=self._telegram_config_path,
         )
-        self._control_bot = TelegramControlBot(self._manager, self._stats)
+        self._control_bot = TelegramControlBot(
+            self._manager,
+            self._stats,
+            config_path=self._telegram_config_path,
+        )
         self._control_bot.set_status_provider(self._runtime_status)
         self._manager.set_on_auth_required(self._control_bot.request_auth_nowait)
         self._register_accounts(config)
@@ -334,12 +338,15 @@ class MaxBridgeDaemon:
 
     async def _reload_telegram_config_if_changed(self) -> bool:
         snapshot = load_telegram_config_snapshot(self._telegram_config_path)
-        if snapshot.fingerprint == self._telegram.observed_fingerprint:
-            return False
-        changed = await self._telegram.reload(snapshot)
-        if changed:
+        forwarder_changed = False
+        control_bot_changed = False
+        if snapshot.fingerprint != self._telegram.observed_fingerprint:
+            forwarder_changed = await self._telegram.reload(snapshot)
+        if forwarder_changed:
             self._sync_telegram_error_handler()
-        return changed
+        if snapshot.fingerprint != self._control_bot.observed_fingerprint:
+            control_bot_changed = await self._control_bot.reload(snapshot)
+        return forwarder_changed or control_bot_changed
 
     async def _watch_telegram_config(self) -> None:
         while True:

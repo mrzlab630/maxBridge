@@ -2,17 +2,22 @@
 
 import asyncio
 import hashlib
+import ipaddress
 import json
 import logging
+import re
+import socket
 import time
 from dataclasses import dataclass
 from pathlib import Path
 
 import aiohttp
+from yarl import URL
 
 from maxbridge.bridge.event_bus import EventBus
 from maxbridge.client.account_manager import AccountManager
 from maxbridge.media.uploader import get_download_url
+from maxbridge.protocol.max_client import DEFAULT_WS_ORIGIN
 from maxbridge.telegram.config import (
     TelegramConfig,
     TelegramConfigSnapshot,
@@ -29,6 +34,11 @@ _FILE_LIMIT = 50 * 1024 * 1024
 _MAX_CAPTION = 1024
 _MAX_TEXT = 4096
 _MAX_ALERT_BODY = 3800
+_MEDIA_TIMEOUT = aiohttp.ClientTimeout(total=120)
+_HTML_TOKEN = re.compile(
+    r"""<(?P<close>/)?(?P<tag>[a-zA-Z][\w-]*)(?:\s(?:"[^"]*"|'[^']*'|[^'"<>])*)?/?>"""
+    r"|&(?:[a-zA-Z][a-zA-Z0-9]*|#\d+|#[xX][0-9a-fA-F]+);",
+)
 _COALESCE_WINDOW = 0.5
 _DELIVERED_TTL = 5 * 60.0
 _PENDING_MAX_ENTRIES = 512
@@ -76,7 +86,7 @@ class TelegramForwarder:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._observed_fingerprint: str | None = None
         self._reload_lock = asyncio.Lock()
-        self._multi = len(account_manager.account_ids) > 1
+        self._alert_tasks: set[asyncio.Task] = set()
         self._coalescing_pending: dict[_MessageIdentity, _PendingMessage] = {}
         self._coalescing_delivered: dict[_MessageIdentity, float] = {}
         self._coalescing_generation = 0
@@ -88,8 +98,12 @@ class TelegramForwarder:
 
     async def stop(self) -> None:
         async with self._reload_lock:
-            await self._deactivate()
             self._loop = None
+            alert_tasks = tuple(self._alert_tasks)
+            for task in alert_tasks:
+                task.cancel()
+            await asyncio.gather(*alert_tasks, return_exceptions=True)
+            await self._deactivate()
 
     async def _deactivate(self, *, close_http: bool = True) -> None:
         self._coalescing_generation += 1
@@ -159,6 +173,10 @@ class TelegramForwarder:
     @property
     def observed_fingerprint(self) -> str | None:
         return self._observed_fingerprint
+
+    @property
+    def _multi(self) -> bool:
+        return len(self._manager.account_ids) > 1
 
     @property
     def is_ready(self) -> bool:
@@ -336,13 +354,17 @@ class TelegramForwarder:
 
     def send_alert_nowait(self, text: str, title: str = "Ошибка maxBridge") -> None:
         """Поставить отправку уведомления в event loop, если Telegram уже поднят."""
-        if not self.is_ready or not self._loop or self._loop.is_closed():
+        loop = self._loop
+        if not self.is_ready or not loop or loop.is_closed():
             return
 
         def _schedule() -> None:
-            asyncio.create_task(self.send_alert(text, title=title))
+            if self._loop is loop and self.is_ready:
+                task = asyncio.create_task(self.send_alert(text, title=title))
+                self._alert_tasks.add(task)
+                task.add_done_callback(self._alert_tasks.discard)
 
-        self._loop.call_soon_threadsafe(_schedule)
+        loop.call_soon_threadsafe(_schedule)
 
     # ── Форматирование ──────────────────────────────────
 
@@ -362,13 +384,13 @@ class TelegramForwarder:
         """Полное сообщение с текстом и описанием вложений."""
         control_text = self._format_control_message(msg)
         if control_text:
-            return control_text[:_MAX_TEXT]
+            return truncate_html(control_text, _MAX_TEXT)
 
         body_lines = self._format_body_lines(msg)
         if not body_lines:
-            return self._format_header(msg)[:_MAX_TEXT]
+            return truncate_html(self._format_header(msg), _MAX_TEXT)
         full_text = f"{self._format_header(msg)}\n" + "\n".join(body_lines)
-        return full_text[:_MAX_TEXT]
+        return truncate_html(full_text, _MAX_TEXT)
 
     def _format_control_message(self, msg: UnifiedMessage) -> str | None:
         """Readable fallback for service actions like join/call/pin."""
@@ -525,8 +547,8 @@ class TelegramForwarder:
     def _format_alert(title: str, text: str) -> str:
         """Подготовить системное уведомление об ошибке."""
         header = f"⚠️ <b>{_esc(title)}</b>"
-        body = (_esc(text).strip() or "Unknown error")[:_MAX_ALERT_BODY]
-        return f"{header}\n<pre>{body}</pre>"
+        body = truncate_html(_esc(text).strip() or "Unknown error", _MAX_ALERT_BODY)
+        return truncate_html(f"{header}\n<pre>{body}</pre>", _MAX_TEXT)
 
     # ── Отправка медиа ──────────────────────────────────
 
@@ -535,7 +557,7 @@ class TelegramForwarder:
         """Send all media attachments, putting the message caption on first success."""
         sent_count = 0
         failed = []
-        caption = self._format_media_caption(msg)[:_MAX_CAPTION]
+        caption = truncate_html(self._format_media_caption(msg), _MAX_CAPTION)
         for media in media_items:
             media_caption = caption if sent_count == 0 else ""
             sent = await self._send_media(media, msg, caption=media_caption)
@@ -555,12 +577,14 @@ class TelegramForwarder:
                 self._log_media_failure("download URL missing", media, msg)
                 return False
 
-            file_bytes = await self._download(url)
+            file_bytes = await self._download(url, omit_origin=atype == "VIDEO")
             if not file_bytes:
                 self._log_media_failure("download failed", media, msg)
                 return False
 
-            full_caption = self._format_full(msg)[:_MAX_CAPTION] if caption is None else caption
+            full_caption = truncate_html(
+                self._format_full(msg) if caption is None else caption, _MAX_CAPTION,
+            )
             data = media.get("data", {})
             if not isinstance(data, dict):
                 data = {}
@@ -698,7 +722,7 @@ class TelegramForwarder:
         lines.append(f"⚠️ Не удалось отправить вложения: {len(failed)}")
         for media in failed[:10]:
             lines.append(f"• {_esc(self._media_display_name(media))}")
-        return "\n".join(lines)[:_MAX_TEXT]
+        return truncate_html("\n".join(lines), _MAX_TEXT)
 
     def _format_media_caption(self, msg: UnifiedMessage) -> str:
         """Caption for successfully forwarded files without attachment placeholders."""
@@ -709,7 +733,7 @@ class TelegramForwarder:
             lines.append(_esc(msg.text))
         if msg.link_type != "REPLY":
             lines.extend(self._format_linked_text_block(msg))
-        return "\n".join(lines)[:_MAX_TEXT]
+        return "\n".join(lines)
 
     def _format_linked_text_block(self, msg: UnifiedMessage) -> list[str]:
         """Render linked message context without attachment placeholder lines."""
@@ -818,71 +842,161 @@ class TelegramForwarder:
             return "↩ <b>Ответ на сообщение</b>"
         return f"🔗 <b>{_esc(link_type)}</b>"
 
-    async def _download(self, url: str) -> bytes | None:
+    async def _download(self, url: str, *, omit_origin: bool = False) -> bytes | None:
         """Скачать файл по URL."""
+        http = self._http
+        if http is None or http.closed:
+            return None
+        headers = {} if omit_origin else {"Origin": DEFAULT_WS_ORIGIN}
         try:
-            async with self._http.get(url) as resp:
-                if resp.status != 200:
+            target = URL(url)
+            for _ in range(10):
+                if not _is_allowed_download_url(target):
                     return None
-                if (resp.content_length or 0) > _FILE_LIMIT:
-                    return None
-                data = await resp.read()
-                if len(data) > _FILE_LIMIT:
-                    return None
-                return data
+                async with http.get(
+                    target, headers=headers, allow_redirects=False, timeout=_MEDIA_TIMEOUT,
+                ) as resp:
+                    if resp.status in {301, 302, 303, 307, 308}:
+                        location = resp.headers.get("Location")
+                        if not location:
+                            return None
+                        target = target.join(URL(location))
+                        continue
+                    if resp.status != 200 or (resp.content_length or 0) > _FILE_LIMIT:
+                        return None
+                    data = bytearray()
+                    async for chunk in resp.content.iter_chunked(65536):
+                        if len(data) + len(chunk) > _FILE_LIMIT:
+                            return None
+                        data.extend(chunk)
+                    return bytes(data)
         except Exception:
             return None
+        return None
 
     async def _tg_send_file(self, method: str, field: str,
                             file_bytes: bytes, filename: str,
                             caption: str) -> bool:
         """Отправить файл в Telegram."""
-        if not self._config or not self._http or self._http.closed:
+        config, http = self._config, self._http
+        if not config or not http or http.closed:
             return False
-        form = aiohttp.FormData()
-        form.add_field("chat_id", self._config.chat_id)
-        form.add_field(field, file_bytes, filename=filename)
-        if caption:
-            form.add_field("caption", caption)
-            form.add_field("parse_mode", "HTML")
 
-        api = _API.format(token=self._config.bot_token, method=method)
+        caption = truncate_html(caption, _MAX_CAPTION)
+        api = _API.format(token=config.bot_token, method=method)
         try:
-            async with self._http.post(api, data=form) as resp:
-                if resp.status != 200:
-                    body = await resp.text()
-                    logger.warning("Telegram %s: %s %s",
-                                   method, resp.status, body[:100])
+            for attempt in range(2):
+                if self._config is not config or self._http is not http or http.closed:
                     return False
-            return True
+                # Multipart bodies are consumed by aiohttp, so build a new one for retry.
+                form = aiohttp.FormData()
+                form.add_field("chat_id", config.chat_id)
+                form.add_field(field, file_bytes, filename=filename)
+                if caption:
+                    form.add_field("caption", caption)
+                    form.add_field("parse_mode", "HTML")
+
+                async with http.post(api, data=form, timeout=_MEDIA_TIMEOUT) as resp:
+                    if resp.status == 200:
+                        return True
+                    if resp.status != 429 or attempt:
+                        body = await resp.text()
+                        logger.warning("Telegram %s: %s %s", method, resp.status, body[:100])
+                        return False
+                    delay = await _retry_after(resp)
+                await asyncio.sleep(delay)
         except Exception:
             logger.debug("Ошибка Telegram %s", method, exc_info=True)
-            return False
+        return False
 
     # ── Отправка текста ─────────────────────────────────
 
     async def _send_text(self, text: str) -> bool:
-        if not self._config or not self._http or self._http.closed:
+        config, http = self._config, self._http
+        if not config or not http or http.closed:
             return False
-        api = _API.format(token=self._config.bot_token,
-                          method="sendMessage")
+        api = _API.format(token=config.bot_token, method="sendMessage")
         payload = {
-            "chat_id": self._config.chat_id,
-            "text": text,
+            "chat_id": config.chat_id,
+            "text": truncate_html(text, _MAX_TEXT),
             "parse_mode": "HTML",
-            "disable_web_page_preview": True,
+            "link_preview_options": {"is_disabled": True},
         }
         try:
-            async with self._http.post(api, json=payload) as resp:
-                if resp.status != 200:
-                    body = await resp.text()
-                    logger.warning("Telegram sendMessage: %s %s",
-                                   resp.status, body[:100])
+            for attempt in range(2):
+                if self._config is not config or self._http is not http or http.closed:
                     return False
-            return True
+                async with http.post(api, json=payload) as resp:
+                    if resp.status == 200:
+                        return True
+                    if resp.status != 429 or attempt:
+                        body = await resp.text()
+                        logger.warning("Telegram sendMessage: %s %s", resp.status, body[:100])
+                        return False
+                    delay = await _retry_after(resp)
+                await asyncio.sleep(delay)
         except Exception:
             logger.debug("Ошибка Telegram sendMessage", exc_info=True)
-            return False
+        return False
+
+
+async def _retry_after(response: aiohttp.ClientResponse) -> int:
+    try:
+        data = await response.json(content_type=None)
+        return max(1, min(30, int(data["parameters"]["retry_after"])))
+    except (ValueError, KeyError, TypeError, OverflowError, aiohttp.ClientError):
+        return 1
+
+
+def _is_allowed_download_url(url: URL) -> bool:
+    host = (url.raw_host or "").lower().rstrip(".")
+    if url.scheme not in {"http", "https"} or not host:
+        return False
+    if host == "localhost" or host.endswith((".localhost", ".local", ".internal")):
+        return False
+    try:
+        address = ipaddress.ip_address(host.split("%", 1)[0])
+    except ValueError:
+        try:
+            # Recognize the legacy IPv4 forms accepted by socket address resolution.
+            address = ipaddress.IPv4Address(socket.inet_aton(host))
+        except OSError:
+            return True
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    return address.is_global and not address.is_reserved and not address.is_multicast
+
+
+def truncate_html(text: str, max_len: int) -> str:
+    """Keep a prefix of Telegram HTML, reserving room for any closing tags."""
+    if max_len <= 0:
+        return ""
+    if len(text) <= max_len:
+        return text
+
+    closing_tags: list[str] = []
+    closing_length = 0
+    for token in _HTML_TOKEN.finditer(text):
+        end = min(token.start(), max_len - closing_length)
+        if end < token.start():
+            break
+        tag = token["tag"]
+        closing = f"</{tag.lower()}>" if tag else ""
+        if token["close"] and closing_tags and closing_tags[-1] == closing:
+            if token.end() + closing_length - len(closing) > max_len:
+                break
+            closing_tags.pop()
+            closing_length -= len(closing)
+        elif tag and not token["close"] and not token[0].endswith("/>"):
+            if token.end() + closing_length + len(closing) > max_len:
+                break
+            closing_tags.append(closing)
+            closing_length += len(closing)
+        if token.end() + closing_length > max_len:
+            break
+    else:
+        end = max_len - closing_length
+    return text[:end] + "".join(reversed(closing_tags))
 
 
 def _esc(text: str) -> str:
