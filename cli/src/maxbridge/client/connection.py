@@ -3,6 +3,8 @@
 import asyncio
 import contextlib
 import logging
+import random
+import time
 from collections.abc import Awaitable
 from typing import Any, Callable, Literal
 
@@ -22,8 +24,9 @@ class MaxConnection:
     """Manages the MaxClient lifecycle: connect, auth, reconnect, heartbeat."""
 
     def __init__(self, session: Session, reconnect_delay: int = 5,
-                 max_retries: int = 10) -> None:
+                 max_retries: int = 10, config: dict[str, Any] | None = None) -> None:
         self._session = session
+        self._config = config
         self._reconnect_delay = reconnect_delay
         self._max_retries = max_retries
         self._client: MaxClient | None = None
@@ -62,9 +65,12 @@ class MaxConnection:
         """Set manager approval hook for each successful reconnect login."""
         self._on_reconnect_authenticated_callback = callback
 
+    def _new_client(self) -> MaxClient:
+        return MaxClient(config=self._config) if self._config is not None else MaxClient()
+
     async def create_raw_client(self) -> MaxClient:
         """Create and connect a raw MaxClient (for initial SMS auth)."""
-        client = MaxClient()
+        client = self._new_client()
         await client.connect()
         self._client = client
         return client
@@ -79,7 +85,7 @@ class MaxConnection:
         """Create client, connect, authenticate with saved token."""
         self._shutdown_requested = False
         self._producer_enabled = False
-        self._client = MaxClient()
+        self._client = self._new_client()
         try:
             await self._client.connect()
             await login_with_token(self._client, self._session)
@@ -145,20 +151,23 @@ class MaxConnection:
     async def send_message(self, chat_id: int, text: str,
                            **kwargs) -> dict[str, Any]:
         """Send a text message."""
-        message: dict[str, Any] = {"text": text}
+        message: dict[str, Any] = {
+            "text": text,
+            "cid": int(time.time() * 1000) * 1000 + random.randint(0, 999),
+            "elements": [],
+        }
         attaches = kwargs.get("attaches")
         if attaches:
             message["attaches"] = attaches
         return await self.client.invoke_method(
             opcode=Opcode.SEND_MESSAGE,
-            payload={"chatId": chat_id, "message": message},
+            payload={"chatId": chat_id, "message": message, "notify": True},
         )
 
     async def get_chat_history(self, chat_id: int, count: int = 30,
                                from_cid: int | None = None) -> dict[str, Any]:
         """Fetch history. from_cid=None uses current time as anchor."""
         if from_cid is None:
-            import time
             from_cid = int(time.time() * 1000)
         return await self.client.invoke_method(
             opcode=Opcode.GET_HISTORY,
@@ -242,7 +251,7 @@ class MaxConnection:
 
                 client: MaxClient | None = None
                 try:
-                    client = MaxClient()
+                    client = self._new_client()
                     await client.connect()
                     await login_with_token(client, self._session)
 

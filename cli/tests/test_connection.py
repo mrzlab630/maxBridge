@@ -9,9 +9,48 @@ import pytest
 from maxbridge.auth.session import Session
 from maxbridge.client.connection import MaxConnection
 from maxbridge.protocol.errors import MaxAuthRequiredError
+from maxbridge.protocol.max_client import MaxClient
+from maxbridge.utils.constants import Opcode
 
 
 class TestMaxConnection:
+    async def test_config_preserved_for_raw_login_and_reconnect(self, monkeypatch):
+        config = {"max_client": {"ws_host": "wss://override.test/ws", "rpc_version": 12}}
+        monkeypatch.setattr(MaxClient, "connect", AsyncMock())
+        monkeypatch.setattr("maxbridge.client.connection.login_with_token", AsyncMock())
+        conn = MaxConnection(MagicMock(), reconnect_delay=0, max_retries=1, config=config)
+        raw = await conn.create_raw_client()
+        await conn.release_raw_client()
+        initial = await conn.connect()
+        await conn._run_reconnect()
+        reconnected = conn.client
+        assert reconnected is not initial
+        for client in (raw, initial, reconnected):
+            assert client._ws_host == "wss://override.test/ws"
+            assert client._rpc_version == 12
+        await conn.disconnect()
+
+    async def test_send_message_includes_client_id_elements_and_notify(self, monkeypatch):
+        conn = MaxConnection(MagicMock())
+        conn._client = MagicMock()
+        conn.client.invoke_method = AsyncMock()
+        monkeypatch.setattr("maxbridge.client.connection.time.time", lambda: 1700000000.5)
+        attaches = [{"_type": "PHOTO", "photoToken": "token"}]
+
+        await conn.send_message(123, "caption", attaches=attaches)
+
+        args = conn.client.invoke_method.await_args.kwargs
+        assert args["opcode"] == Opcode.SEND_MESSAGE
+        message = args["payload"]["message"]
+        assert 1700000000500000 <= message["cid"] <= 1700000000500999
+        assert args["payload"] == {
+            "chatId": 123,
+            "notify": True,
+            "message": {
+                "text": "caption", "elements": [], "cid": message["cid"], "attaches": attaches,
+            },
+        }
+
     @pytest.mark.asyncio
     async def test_connect_notifies_auth_required(self, monkeypatch, tmp_dir, encryptor):
         session = Session(os.path.join(tmp_dir, "auth.session"), encryptor)

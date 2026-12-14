@@ -6,13 +6,15 @@ keepalive, hello, SMS auth, token auth, reconnect callback.
 
 import asyncio
 import contextlib
-import itertools
 import json
 import logging
+import time
 import uuid
 from typing import Any, Callable, Coroutine
 
+import msgpack
 import websockets
+from websockets.exceptions import ConnectionClosed
 
 from maxbridge.config import load_config
 from maxbridge.protocol.errors import (
@@ -21,25 +23,29 @@ from maxbridge.protocol.errors import (
     MaxPasswordChallengeRequired,
     raise_for_payload,
 )
+from maxbridge.protocol.framing import FRAME_PROTO, decode_frame, encode_frame
+from maxbridge.utils.constants import Opcode
 
 logger = logging.getLogger("maxbridge.protocol.max_client")
 
-DEFAULT_WS_HOST = "wss://ws-api.oneme.ru/websocket"
+DEFAULT_WS_HOST = "wss://api.oneme.ru/websocket"
 DEFAULT_WS_ORIGIN = "https://web.max.ru"
 DEFAULT_WS_USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    "(KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36"
 )
-DEFAULT_RPC_VERSION = 11
-DEFAULT_APP_VERSION = "26.2.2"
+DEFAULT_RPC_VERSION = FRAME_PROTO
+DEFAULT_APP_VERSION = "26.11.9"
 DEFAULT_KEEPALIVE_INTERVAL = 30
 DEFAULT_KEEPALIVE_TIMEOUT = 15
 DEFAULT_HELLO = {
     "device_type": "WEB",
-    "locale": "ru_RU",
-    "device_locale": "ru-RU",
+    "push_device_type": "WEBPUSH",
+    "locale": "ru",
+    "device_locale": "ru",
     "os_version": "Linux",
-    "device_name": "maxBridge",
+    "device_name": "Google Chrome 152.0",
+    "is_pwa": False,
     "screen": "1920x1080 1.0x",
     "timezone": "Europe/Moscow",
 }
@@ -52,8 +58,8 @@ class MaxClient:
     """Async MAX messenger WebSocket client."""
 
     def __init__(self, config: dict[str, Any] | None = None) -> None:
-        client_cfg = (config or load_config()).get("max_client", {})
-        hello_cfg = client_cfg.get("hello", {})
+        client_cfg = (load_config() if config is None else config).get("max_client", {})
+        hello_cfg = {**DEFAULT_HELLO, **client_cfg.get("hello", {})}
 
         self._ws_host = client_cfg.get("ws_host", DEFAULT_WS_HOST)
         self._ws_origin = client_cfg.get("ws_origin", DEFAULT_WS_ORIGIN)
@@ -66,22 +72,25 @@ class MaxClient:
         self._keepalive_timeout = int(
             client_cfg.get("keepalive_timeout", DEFAULT_KEEPALIVE_TIMEOUT),
         )
+        self._client_session_id = int(time.time() * 1000)
         self._hello = {
-            "deviceType": hello_cfg.get("device_type", DEFAULT_HELLO["device_type"]),
-            "locale": hello_cfg.get("locale", DEFAULT_HELLO["locale"]),
-            "osVersion": hello_cfg.get("os_version", DEFAULT_HELLO["os_version"]),
-            "deviceName": hello_cfg.get("device_name", DEFAULT_HELLO["device_name"]),
+            "deviceType": hello_cfg["device_type"],
+            "pushDeviceType": hello_cfg["push_device_type"],
+            "locale": hello_cfg["locale"],
+            "deviceLocale": hello_cfg["device_locale"],
+            "osVersion": hello_cfg["os_version"],
+            "deviceName": hello_cfg["device_name"],
             "headerUserAgent": self._ws_user_agent,
-            "deviceLocale": hello_cfg.get(
-                "device_locale", DEFAULT_HELLO["device_locale"],
-            ),
+            "isPwa": hello_cfg["is_pwa"],
             "appVersion": self._app_version,
-            "screen": hello_cfg.get("screen", DEFAULT_HELLO["screen"]),
-            "timezone": hello_cfg.get("timezone", DEFAULT_HELLO["timezone"]),
+            "screen": hello_cfg["screen"],
+            "timezone": hello_cfg["timezone"],
         }
         self._connection = None
-        self._seq = itertools.count(1)
+        self._seq = 0
         self._pending: dict[int, asyncio.Future] = {}
+        self._attachment_waiters: dict[str, asyncio.Future[bool]] = {}
+        self._heartbeat_tasks: set[asyncio.Task] = set()
         self._recv_task: asyncio.Task | None = None
         self._keepalive_task: asyncio.Task | None = None
         self._packet_callback: PacketCallback | None = None
@@ -98,6 +107,20 @@ class MaxClient:
     def is_connected(self) -> bool:
         return self._connection is not None
 
+    @property
+    def http_headers(self) -> dict[str, str]:
+        """Browser identity shared by the WebSocket handshake and media POSTs."""
+        return {
+            "Origin": self._ws_origin,
+            "User-Agent": self._ws_user_agent,
+            "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
+            "sec-ch-ua": '"Chromium";v="152", "Google Chrome";v="152", "Not_A Brand";v="99"',
+            "sec-ch-ua-mobile": "?0",
+            "sec-ch-ua-platform": '"Linux"',
+            "Cache-Control": "no-cache",
+            "Pragma": "no-cache",
+        }
+
     # ── Connection ──────────────────────────────────────────
 
     async def connect(self) -> None:
@@ -108,10 +131,7 @@ class MaxClient:
         self._closing = False
         self._connection = await websockets.connect(
             self._ws_host,
-            additional_headers={
-                "Origin": self._ws_origin,
-                "User-Agent": self._ws_user_agent,
-            },
+            additional_headers=self.http_headers,
         )
         self._recv_task = asyncio.create_task(self._recv_loop())
         logger.debug("Connected to %s", self._ws_host)
@@ -122,6 +142,13 @@ class MaxClient:
         self._is_logged_in = False
         current = asyncio.current_task()
         tasks_to_wait: list[asyncio.Task] = []
+
+        for waiter in self._attachment_waiters.values():
+            waiter.cancel()
+        self._attachment_waiters.clear()
+        for task in self._heartbeat_tasks:
+            task.cancel()
+            tasks_to_wait.append(task)
 
         keepalive_task = self._keepalive_task
         self._keepalive_task = None
@@ -162,7 +189,35 @@ class MaxClient:
         """Set callback invoked when connection drops."""
         self._reconnect_callback = callback
 
+    def register_attachment_waiter(self, file_id: int | str) -> asyncio.Future[bool]:
+        """Register synchronously so a NOTIF_ATTACH during the POST cannot be missed."""
+        key = str(file_id)
+        waiter = self._attachment_waiters.get(key)
+        if waiter is None or waiter.done():
+            waiter = asyncio.get_running_loop().create_future()
+            self._attachment_waiters[key] = waiter
+        return waiter
+
+    def clear_attachment_waiter(self, file_id: int | str) -> None:
+        waiter = self._attachment_waiters.pop(str(file_id), None)
+        if waiter is not None:
+            waiter.cancel()
+
+    async def wait_for_attachment(self, file_id: int | str) -> bool:
+        """Wait for a file-ready notification, releasing the waiter on cancellation."""
+        try:
+            return await self.register_attachment_waiter(file_id)
+        finally:
+            self.clear_attachment_waiter(file_id)
+
     # ── RPC ─────────────────────────────────────────────────
+
+    def _next_seq(self) -> int:
+        for _ in range(1 << 16):
+            self._seq = -32768 if self._seq == 32767 else self._seq + 1
+            if self._seq not in self._pending:
+                return self._seq
+        raise MaxConnectionError("All MAX sequence numbers are in use")
 
     async def invoke_method(self, opcode: int, payload: dict[str, Any],
                             timeout: float = 30.0) -> dict[str, Any]:
@@ -170,21 +225,16 @@ class MaxClient:
         if not self._connection:
             raise RuntimeError("Not connected")
 
-        seq = next(self._seq)
-        request = {
-            "ver": self._rpc_version,
-            "cmd": 0,
-            "seq": seq,
-            "opcode": opcode,
-            "payload": payload,
-        }
+        seq = self._next_seq()
+        frame = encode_frame(cmd=0, seq=seq, opcode=opcode, payload=payload,
+                             proto=self._rpc_version)
         logger.debug("-> opcode=%d seq=%d", opcode, seq)
 
         future = asyncio.get_running_loop().create_future()
         self._pending[seq] = future
 
         try:
-            await self._connection.send(json.dumps(request))
+            await self._connection.send(frame)
             done, _ = await asyncio.wait(
                 {future},
                 timeout=timeout,
@@ -225,6 +275,7 @@ class MaxClient:
             payload={
                 "userAgent": dict(self._hello),
                 "deviceId": self._device_id,
+                "clientSessionId": self._client_session_id,
             },
         )
         payload = response.get("payload", {})
@@ -402,13 +453,34 @@ class MaxClient:
 
     # ── Receive loop ────────────────────────────────────────
 
+    async def _ack_heartbeat(self, seq: int) -> None:
+        """Reply directly with the server's sequence, without starting another RPC."""
+        try:
+            await self._connection.send(encode_frame(
+                cmd=1, seq=seq, opcode=Opcode.KEEPALIVE, payload={"interactive": True},
+                proto=self._rpc_version,
+            ))
+        except Exception as exc:
+            logger.warning("Heartbeat ACK failed: %s", exc)
+
     async def _recv_loop(self) -> None:
         """Process incoming WebSocket packets."""
         try:
             async for raw in self._connection:
                 try:
-                    packet = json.loads(raw)
-                except json.JSONDecodeError:
+                    if isinstance(raw, str):
+                        packet = json.loads(raw)
+                        if not isinstance(packet, dict) or not isinstance(
+                            packet.get("payload", {}), dict
+                        ):
+                            raise ValueError("Invalid JSON packet")
+                        if not isinstance(packet.get("seq", 0), int):
+                            raise ValueError("Invalid JSON sequence")
+                    else:
+                        packet = decode_frame(raw, expected_proto=self._rpc_version)
+                except (ValueError, TypeError, OverflowError, RecursionError,
+                        msgpack.UnpackException) as exc:
+                    logger.warning("Skipping malformed MAX frame: %s", exc)
                     continue
 
                 op = packet.get("opcode", "?")
@@ -416,17 +488,31 @@ class MaxClient:
                 cmd = packet.get("cmd", "?")
                 logger.debug("<< RECV cmd=%s op=%s seq=%s", cmd, op, seq)
 
-                future = self._pending.pop(seq, None)
+                if op == Opcode.UPLOAD_COMPLETE:
+                    file_id = packet.get("payload", {}).get("fileId")
+                    if file_id is not None:
+                        waiter = self._attachment_waiters.pop(str(file_id), None)
+                        if waiter is not None and not waiter.done():
+                            waiter.set_result(True)
 
-                if future and not future.done():
-                    future.set_result(packet)
+                if cmd in (1, 3) and seq in self._pending:
+                    future = self._pending[seq]
+                    if not future.done():
+                        future.set_result(packet)
+                    if op != Opcode.UPLOAD_COMPLETE:
+                        continue
+
+                if op == Opcode.KEEPALIVE and cmd == 0:
+                    task = asyncio.create_task(self._ack_heartbeat(seq))
+                    self._heartbeat_tasks.add(task)
+                    task.add_done_callback(self._heartbeat_tasks.discard)
                 elif self._packet_callback:
                     asyncio.create_task(
                         self._safe_callback(packet)
                     )
                 else:
                     logger.debug("<< unhandled op=%s seq=%s", op, seq)
-        except websockets.exceptions.ConnectionClosed:
+        except ConnectionClosed:
             logger.warning("WebSocket connection closed")
             self._schedule_reconnect()
         except asyncio.CancelledError:

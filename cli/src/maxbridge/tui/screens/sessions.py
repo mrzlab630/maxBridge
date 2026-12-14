@@ -68,7 +68,9 @@ class SessionDetailScreen(Screen):
         log.write("[dim]⏳ Загрузка профиля...[/dim]")
         client = None
         try:
-            client, resp = await connect_and_login(self._session)
+            client, resp = await connect_and_login(
+                self._session, config=getattr(self.app, "_config", None),
+            )
             payload = resp.get("payload") or {}
             profile = payload.get("profile", {})
             contact = profile.get("contact", {})
@@ -263,7 +265,9 @@ class SessionScreen(Screen):
             return
         client = None
         try:
-            client, resp = await connect_and_login(session)
+            client, resp = await connect_and_login(
+                session, config=getattr(self.app, "_config", None),
+            )
             contact = (resp.get("payload") or {}).get(
                 "profile", {}).get("contact", {})
             self._sessions_cache[aid] = {
@@ -333,13 +337,16 @@ class SessionScreen(Screen):
             self._finish_new_auth(tmp_aid, cfg, session, ok)
 
         self._accounts_cfg[tmp_aid] = cfg
+        app_config = getattr(self.app, "_config", None)
         self.app.push_screen(
             QRScreen(
                 session,
                 tmp_aid,
+                config=app_config,
                 duplicate_guard=lambda identity: self._find_duplicate_account(
                     identity,
                     tmp_aid,
+                    app_config=app_config,
                 ),
             ),
             on_qr,
@@ -349,8 +356,10 @@ class SessionScreen(Screen):
         self,
         max_contact_id: str,
         exclude_account_id: str,
+        *,
+        app_config: dict | None = None,
     ) -> str | None:
-        manager = AccountManager(self._encryptor)
+        manager = AccountManager(self._encryptor, config=app_config)
         for account_id, config in self._accounts_cfg.items():
             if account_id != exclude_account_id:
                 manager.add_account(account_id, config)

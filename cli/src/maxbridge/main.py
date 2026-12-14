@@ -76,7 +76,7 @@ class TerminalAuthenticator:
         key_path = get_nested(config, "security.key_file", "data/master.key")
         encryptor = TokenEncryptor(key_path)
         encryptor.ensure_key()
-        self._manager = AccountManager(encryptor)
+        self._manager = AccountManager(encryptor, config=config)
         _register_configured_accounts(self._manager, config)
 
     async def authenticate(self, account_id: str | None = None) -> None:
@@ -138,7 +138,7 @@ class MaxBridgeDaemon:
         self._encryptor = TokenEncryptor(key_path)
         self._encryptor.ensure_key()
 
-        self._manager = AccountManager(self._encryptor)
+        self._manager = AccountManager(self._encryptor, config=config)
         self._manager.set_on_fatal(self.request_shutdown)
 
         self._entity_cache = EntityCache(

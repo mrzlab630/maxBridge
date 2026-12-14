@@ -198,7 +198,7 @@ class Commander:
         _p(f"{C_GREEN}[{aid}] Session removed{C_RESET}")
 
     async def _do_qr_auth(self, session: Session) -> None:
-        client = MaxClient()
+        client = MaxClient(config=self._config)
         try:
             await client.connect()
             await authenticate_qr(client, session)
@@ -369,7 +369,7 @@ class Commander:
         session = Session(sess_path, self._encryptor)
         if not session.load():
             raise RuntimeError(f"No session for '{account_id}'. Run 'auth' first.")
-        return MaxClient(), session
+        return MaxClient(config=self._config), session
 
     # ── Helpers ─────────────────────────────────────────────
 

@@ -20,8 +20,9 @@ logger = logging.getLogger("maxbridge.client.account_manager")
 class AccountManager:
     """Manages multiple MAX accounts — connect, disconnect, route events."""
 
-    def __init__(self, encryptor: TokenEncryptor) -> None:
+    def __init__(self, encryptor: TokenEncryptor, *, config: dict[str, Any] | None = None) -> None:
         self._encryptor = encryptor
+        self._config = config
         self._accounts: dict[str, Account] = {}
         self._packet_callbacks: dict[str, PacketHandler] = {}
         self._account_states: dict[str, dict[str, Any]] = {}
@@ -58,7 +59,7 @@ class AccountManager:
         if account_id in self._accounts:
             raise ValueError(f"Account '{account_id}' already registered")
 
-        account = Account(account_id, config, self._encryptor)
+        account = Account(account_id, config, self._encryptor, app_config=self._config)
         if self._on_fatal_callback:
             account.connection.set_on_fatal(self._on_fatal_callback)
         if self._on_auth_required_callback:

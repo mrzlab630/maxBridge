@@ -35,10 +35,13 @@ class QRScreen(ModalScreen[bool]):
         session: Session,
         account_id: str,
         duplicate_guard: Callable[[str], Awaitable[str | None]] | None = None,
+        *,
+        config: dict | None = None,
     ) -> None:
         super().__init__()
         self._session = session
         self._aid = account_id
+        self._config = config
         self._duplicate_guard = duplicate_guard
         self._password_future: asyncio.Future[str] | None = None
 
@@ -86,7 +89,8 @@ class QRScreen(ModalScreen[bool]):
     async def _do_auth(self) -> None:
         log = self.query_one("#qr-log", RichLog)
         status = self.query_one("#qr-status-label", Label)
-        client = MaxClient()
+        config = getattr(self, "_config", None)
+        client = MaxClient(config=config) if config is not None else MaxClient()
         try:
             await client.connect()
             qr_session = await request_qr_session(client)
